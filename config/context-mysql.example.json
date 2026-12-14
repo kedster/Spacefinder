@@ -1,0 +1,8 @@
+{
+  "host": "<approved-database-host>",
+  "port": 3306,
+  "database": "<approved-database>",
+  "user": "<read-only-service-user>",
+  "password": "<supply-through-private-environment>",
+  "ssl_ca": "<local-trust-anchor-file>"
+}
