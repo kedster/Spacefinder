@@ -1,0 +1,100 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from spacefinder import App, Scanner
+
+
+class NativeTreeTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        base = Path(self.temp.name)
+        self.root = base / "test-root"
+        self.alpha = self.root / "alpha"
+        self.beta = self.root / "beta"
+        for folder in (self.alpha, self.beta):
+            folder.mkdir(parents=True)
+        self.index = str(base / "fixture.sqlite")
+        (self.alpha / "windows.ISO").write_bytes(b"1234")
+        (self.beta / "other.iso").write_bytes(b"1234")
+        for number in range(60):
+            (self.alpha / f"log-{number:02}.txt").write_bytes(b"log")
+        self.scan()
+        self.app = App(self.index)
+        self.addCleanup(self.close_app)
+        self.app.update()
+
+    def close_app(self):
+        for pending in self.app.tk.splitlist(self.app.tk.call("after", "info")):
+            self.app.after_cancel(pending)
+        self.app.close()
+
+    def scan(self):
+        scan = Scanner(str(self.root), db_path=self.index, backend="crawl", incremental=True)
+        scan.run()
+        self.assertIsNone(scan.error)
+
+    def names(self):
+        return {row.name for row in self.app._result_rows.values()}
+
+    def test_iso_scope_and_add_then_remove_on_rescan(self):
+        selected = self.app.db.execute("SELECT id FROM dirs WHERE name='alpha'").fetchone()[0]
+        self.app.jump(selected)
+        self.assertIn("other.iso", self.names())  # Stock search remains global.
+        self.app.iso_btn.invoke()
+        self.assertEqual(self.names(), {"windows.ISO"})
+        self.assertEqual(self.app.search_args()["scope"], selected)
+        self.app.up()
+        self.assertEqual(self.names(), {"windows.ISO", "other.iso"})
+        self.app.jump(selected)
+        self.app.cat.set("Pictures")
+        self.app.run_search()
+        self.assertEqual(self.names(), set())
+        self.app.cat.set("All")
+        self.app.run_search()
+        (self.alpha / "new.iso").write_bytes(b"567890")
+        self.scan()
+        self.app.load_index(focus_path=str(self.alpha))
+        self.assertEqual(self.names(), {"windows.ISO", "new.iso"})
+        (self.alpha / "windows.ISO").unlink()
+        self.scan()
+        self.app.load_index(focus_path=str(self.alpha))
+        self.assertEqual(self.names(), {"new.iso"})
+        self.app.iso_btn.invoke()
+        self.app.q.set("log-13")
+        self.app.run_search()
+        self.assertEqual(self.names(), {"log-13.txt"})
+
+    def test_top_filter_controls_reflow_and_results_keep_scroll_and_selection(self):
+        a = self.app
+        a.geometry("1300x860")
+        a.update()
+        wide = a.filter_bar.winfo_height()
+        a.geometry("520x760")
+        a.update()
+        self.assertGreater(a.filter_bar.winfo_height(), wide)
+        self.assertEqual(a.iso_btn.winfo_ismapped(), 1)
+        self.assertGreater(a.tree.winfo_height(), 100)
+        self.assertGreater(a.tree.winfo_width(), 220)
+        a.tabs.select(a.tabs.tabs()[1])
+        a.update()
+        selected_folder = a.ftree.get_children()[0]
+        a.ftree.selection_set(selected_folder)
+        a.geometry("660x760")
+        a.update()
+        self.assertEqual(a.ftree.selection(), (selected_folder,))
+        a.tabs.select(a.results_tab)
+        a.update()
+        a.tree.yview_moveto(0.5)
+        pick = a.tree.get_children()[33]
+        selected = a._result_rows[pick].path
+        a.tree.selection_set(pick)
+        before = a.tree.yview()[0]
+        a.search()
+        self.assertEqual([a._result_rows[i].path for i in a.tree.selection()], [selected])
+        self.assertAlmostEqual(a.tree.yview()[0], before, places=1)
+
+
+if __name__ == "__main__":
+    unittest.main()
