@@ -22,3 +22,4 @@ Python 3.10 was used for testing. Tk is required for the desktop app. Pillow sup
 - python tools/scratch_restore.py native/spacefinder.py
 
 Tests use temporary fixtures, not live drives or stores. See [disaster recovery](docs/disaster-recovery.md) and [source scope](docs/source-scope.md).
+For metadata-only e-book discovery and the separate PDF review queue, see [extension registry](docs/ebook-extension-registry.md).

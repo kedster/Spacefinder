@@ -19,6 +19,7 @@ from features import human
 from scan_core import CATEGORIES, DB_PATH, ScanFilter, Scanner, connect, is_current
 from commands import cli, portable_directory
 from desktop_tools import DesktopTools
+from ebook_review import show_review
 from reports import display_date, file_rows, has_index, save_snapshot, scan_details
 from searches import SearchCriteria, SearchStore
 from windows_disk import io_path, shell_action
@@ -190,6 +191,7 @@ class App(DesktopTools, tk.Tk):
         for label, command in (("Reset view", self.reset_view), ("Find duplicates", self.find_dupes),
                                ("Similar images", self.find_similar)):
             groups.append(ttk.Button(opts, text=label, command=command))
+        groups.append(ttk.Button(opts, text="E-book Review", command=lambda: show_review(self)))
         opts.bind("<Configure>", lambda e: self._wrap_filters(groups, e.width))
         self.legend = ttk.Frame(self)
         self.legend.pack(fill="x", padx=6, pady=2)
