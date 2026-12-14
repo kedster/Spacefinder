@@ -112,6 +112,7 @@ class App(DesktopTools, tk.Tk):
         self._folder_sort = ("size", True)
         self._result_rows = {}
         self._extension = None
+        self.iso_only = tk.BooleanVar(value=False)
         self._category_totals = {}
         self.scanner = None
         self.stack = []  # (dir_id, name) breadcrumb
@@ -138,7 +139,7 @@ class App(DesktopTools, tk.Tk):
         top = ttk.Frame(self)
         top.pack(fill="x", padx=6, pady=4)
         self.root_var = tk.StringVar(value="C:\\" if sys.platform == "win32" else "/")
-        ttk.Entry(top, textvariable=self.root_var, width=30).pack(side="left")
+        ttk.Entry(top, textvariable=self.root_var, width=12).pack(side="left", fill="x", expand=True)
         ttk.Button(top, text="Targets…", command=self.pick_targets).pack(side="left", padx=2)
         self.scan_btn = ttk.Button(top, text="Scan / Rescan", command=self.start_scan)
         self.scan_btn.pack(side="left", padx=4)
@@ -148,15 +149,15 @@ class App(DesktopTools, tk.Tk):
         self.cancel_btn.pack(side="left")
         ttk.Button(top, text="Up", command=self.up).pack(side="left")
         self.status = tk.StringVar(value="No index. Pick a folder or drive and press Scan.")
-        ttk.Label(top, textvariable=self.status).pack(side="left", padx=10)
+        ttk.Label(self, textvariable=self.status, anchor="w").pack(fill="x", padx=8)
 
         search = ttk.Frame(self)
         search.pack(fill="x", padx=6)
         ttk.Button(search, text="Search", command=self.run_search).pack(side="left")
         self.q = tk.StringVar()
         self.q.trace_add("write", self._schedule_search)
-        entry = ttk.Entry(search, textvariable=self.q, width=40)
-        entry.pack(side="left", padx=4)
+        entry = ttk.Entry(search, textvariable=self.q, width=10)
+        entry.pack(side="left", padx=4, fill="x", expand=True)
         entry.bind("<Return>", lambda e: self.run_search())
         self.cat = tk.StringVar(value="All")
         cb = ttk.Combobox(search, textvariable=self.cat, state="readonly", width=12,
@@ -164,25 +165,32 @@ class App(DesktopTools, tk.Tk):
         cb.pack(side="left")
         cb.bind("<<ComboboxSelected>>", lambda e: self.search())
         self.crumb = tk.StringVar()
-        ttk.Label(search, textvariable=self.crumb).pack(side="left", padx=12)
+        ttk.Label(self, textvariable=self.crumb, anchor="w").pack(fill="x", padx=8)
         self.hover = tk.StringVar()
         ttk.Label(self, textvariable=self.hover, anchor="w").pack(fill="x", padx=8)
 
-        opts = ttk.Frame(self)
+        opts = self.filter_bar = ttk.Frame(self)
         opts.pack(fill="x", padx=6, pady=2)
+        groups = []
         self.color_mode = tk.StringVar(value="Type")
         self.min_size = tk.StringVar(value="Any size")
         self.min_age = tk.StringVar(value="Any age")
         for label, var, vals, w in (("Color by", self.color_mode, COLOR_MODES, 7),
                                     ("Files", self.min_size, list(SIZE_FILTERS), 10),
                                     ("Older than", self.min_age, list(AGE_FILTERS), 10)):
-            ttk.Label(opts, text=label).pack(side="left", padx=(8, 2))
-            box = ttk.Combobox(opts, textvariable=var, values=vals, state="readonly", width=w)
+            group = ttk.Frame(opts)
+            groups.append(group)
+            ttk.Label(group, text=label).pack(side="left", padx=(6, 2))
+            box = ttk.Combobox(group, textvariable=var, values=vals, state="readonly", width=w)
             box.pack(side="left")
             box.bind("<<ComboboxSelected>>", self.on_filter_change)
-        ttk.Button(opts, text="Reset view", command=self.reset_view).pack(side="left", padx=8)
-        ttk.Button(opts, text="Find duplicates", command=self.find_dupes).pack(side="left")
-        ttk.Button(opts, text="Similar images", command=self.find_similar).pack(side="left", padx=4)
+        self.iso_btn = ttk.Checkbutton(opts, text="ISO files in this folder", variable=self.iso_only,
+                                       command=self._toggle_iso)
+        groups.append(self.iso_btn)
+        for label, command in (("Reset view", self.reset_view), ("Find duplicates", self.find_dupes),
+                               ("Similar images", self.find_similar)):
+            groups.append(ttk.Button(opts, text=label, command=command))
+        opts.bind("<Configure>", lambda e: self._wrap_filters(groups, e.width))
         self.legend = ttk.Frame(self)
         self.legend.pack(fill="x", padx=6, pady=2)
         self.cat_vars = {c: tk.BooleanVar(value=True) for c in CAT_COLOR}
@@ -207,7 +215,8 @@ class App(DesktopTools, tk.Tk):
 
         ttk.Style(self).configure("Thumb.Treeview", rowheight=44)
         cols = ("size", "type", "path")
-        self.tree = ttk.Treeview(self.tabs, columns=cols, show="tree headings", style="Thumb.Treeview")
+        self.results_tab = ttk.Frame(self.tabs)
+        self.tree = ttk.Treeview(self.results_tab, columns=cols, show="tree headings", style="Thumb.Treeview")
         self.tree.heading("#0", text="Name")
         self.tree.heading("size", text="Size")
         self.tree.heading("type", text="Type")
@@ -222,9 +231,10 @@ class App(DesktopTools, tk.Tk):
         self.tree.bind("<Delete>", lambda _: self.recycle_selected([self._result_rows[iid].path
                        for iid in self.tree.selection() if iid in self._result_rows])
                        if sys.platform == "win32" and self.tree.selection() else None)
-        self.tabs.add(self.tree, text="Results")
+        self._add_tree_tab(self.results_tab, self.tree, "Results")
 
-        self.ftree = ttk.Treeview(self.tabs, columns=("size", "pct", "count", "modified", "bar"), show="tree headings")
+        folder_tab = ttk.Frame(self.tabs)
+        self.ftree = ttk.Treeview(folder_tab, columns=("size", "pct", "count", "modified", "bar"), show="tree headings")
         for col, text, width, anchor in (("#0", "Folder", 300, "w"), ("size", "Size", 90, "e"),
                                          ("pct", "% of parent", 80, "e"), ("count", "Files", 70, "e"),
                                          ("modified", "Last modified", 146, "w"), ("bar", "Usage", 140, "w")):
@@ -233,16 +243,17 @@ class App(DesktopTools, tk.Tk):
         self.ftree.bind("<<TreeviewOpen>>", self.open_folder_node)
         self.ftree.bind("<Double-1>", self.goto_folder)
         self.ftree.bind("<Button-3>", self.folder_context)
-        self.tabs.add(self.ftree, text="Folders")
+        self._add_tree_tab(folder_tab, self.ftree, "Folders")
 
-        self.ttree = ttk.Treeview(self.tabs, columns=("cat", "count", "size", "pct"), show="tree headings")
+        types_tab = ttk.Frame(self.tabs)
+        self.ttree = ttk.Treeview(types_tab, columns=("cat", "count", "size", "pct"), show="tree headings")
         for col, text, width, anchor in (("#0", "Extension", 120, "w"), ("cat", "Category", 100, "w"),
                                          ("count", "Files", 90, "e"), ("size", "Size", 100, "e"),
                                          ("pct", "%", 70, "e")):
             self.ttree.heading(col, text=text)
             self.ttree.column(col, width=width, anchor=anchor)
         self.ttree.bind("<Double-1>", self.pick_type)
-        self.tabs.add(self.ttree, text="Types")
+        self._add_tree_tab(types_tab, self.ttree, "Types")
         self.tabs.bind("<<NotebookTabChanged>>", lambda e: self.refresh_types())
 
         pv = ttk.Frame(bottom, width=320)
@@ -253,6 +264,28 @@ class App(DesktopTools, tk.Tk):
         self.pv_info.pack(fill="x", padx=4)
         self.pv_text = tk.Text(pv, height=8, width=36, wrap="word", state="disabled", font=("Consolas", 9))
         self.pv_text.pack(fill="both", expand=True, padx=4, pady=4)
+
+    @staticmethod
+    def _wrap_filters(groups, width):
+        row = col = used = 0
+        for group in groups:
+            needed = group.winfo_reqwidth() + 8
+            if col and used + needed > width:
+                row, col, used = row + 1, 0, 0
+            if group.grid_info().get("row") != row or group.grid_info().get("column") != col:
+                group.grid(row=row, column=col, sticky="w", padx=4, pady=2)
+            col, used = col + 1, used + needed
+
+    def _add_tree_tab(self, frame, tree, title):
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+        vertical = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        horizontal = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal.grid(row=1, column=0, sticky="ew")
+        self.tabs.add(frame, text=title)
 
     # ---- index / scan ----
     def load_index(self, *, restore_settings=True, focus_path=None, preserve_zoom=False):
@@ -397,6 +430,8 @@ class App(DesktopTools, tk.Tk):
         if len(self.stack) > 1:
             self.stack.pop()
             self.reset_view()
+            if self.iso_only.get():
+                self.search()
 
     def _debounce_redraw(self):
         if self._redraw_job:
@@ -582,8 +617,7 @@ class App(DesktopTools, tk.Tk):
             return
         p, _, parent = t
         if p[0] == "dir":
-            self.stack = self._stack_for(p[1])
-            self.reset_view()
+            self.jump(p[1])
         else:
             self.show_preview(os.path.join(self._dir_path(parent[0]), p[2]), p[1])
 
@@ -668,6 +702,8 @@ class App(DesktopTools, tk.Tk):
         if chain:
             self.stack = chain
             self.reset_view()
+            if self.iso_only.get():
+                self.search()
 
     def folder_context(self, e):
         iid = self.ftree.identify_row(e.y)
@@ -711,11 +747,12 @@ class App(DesktopTools, tk.Tk):
         iid = self.ttree.identify_row(e.y)
         text = self.ttree.item(iid)["text"] if iid else ""
         if text.startswith(".") or text == "(none)":
+            self.iso_only.set(False)
             self.q.set("")
             self._extension = text[1:] if text.startswith(".") else ""
             self.cat.set("All")
             self.search()
-            self.tabs.select(self.tree)
+            self.tabs.select(self.results_tab)
 
     # ---- preview ----
     def on_result_select(self, _):
@@ -790,13 +827,21 @@ class App(DesktopTools, tk.Tk):
         return SearchCriteria(self.q.get(), self.cat.get(), self._extension, self.result_filters)
 
     def search_args(self):
-        return self.search_criteria().search_args()
+        args = self.search_criteria().search_args()
+        if self.iso_only.get() and self.stack:
+            args.update(extension="iso", scope=self.stack[-1][0])
+        return args
+
+    def _toggle_iso(self):
+        self.tabs.select(self.results_tab)
+        self.search()
 
     def run_search(self):
         self.search(remember=True)
-        self.tabs.select(self.tree)
+        self.tabs.select(self.results_tab)
 
     def restore_search(self, criteria):
+        self.iso_only.set(False)
         self.q.set(criteria.query)
         self.cat.set(criteria.category)
         self._extension = criteria.extension
@@ -809,14 +854,22 @@ class App(DesktopTools, tk.Tk):
             self._search_job = None
         if not self.stack:
             return
+        selected = {self._result_rows[i].path for i in self.tree.selection() if i in self._result_rows}
+        focus = self._result_rows.get(self.tree.focus())
+        scroll_y, scroll_x = self.tree.yview()[0], self.tree.xview()[0]
         self.tree.delete(*self.tree.get_children())
         self._result_rows.clear()
+        retained = []
         thumbs = 0
         criteria = self.search_criteria()
         try:
-            for row in file_rows(self.db, limit=1000, **criteria.search_args()):
+            for row in file_rows(self.db, limit=1000, **self.search_args()):
                 iid = self.tree.insert("", "end", text=row.name, values=(human(row.size), row.category, row.folder))
                 self._result_rows[iid] = row
+                if row.path in selected:
+                    retained.append(iid)
+                if focus and focus.path == row.path:
+                    self.tree.focus(iid)
                 if row.category in ("Pictures", "Videos") and thumbs < 150:
                     thumbs += 1
                     img = self.thumbs.get(row.path, 40, lambda im, i=iid: self._set_row_image(i, im))
@@ -825,7 +878,16 @@ class App(DesktopTools, tk.Tk):
         except ValueError as exc:
             self.status.set(str(exc))
             return
-        if remember:
+        self.tree.selection_set(retained)
+        self.tree.yview_moveto(scroll_y)
+        self.tree.xview_moveto(scroll_x)
+        if not retained and self._pv_path:
+            self._pv_path = None
+            self.pv_img.configure(image="")
+            self.pv_img.image = None
+            self.pv_info.configure(text="")
+            self._set_text("")
+        if remember and not self.iso_only.get():
             try:
                 self.search_store.remember(criteria)
             except sqlite3.Error as exc:
