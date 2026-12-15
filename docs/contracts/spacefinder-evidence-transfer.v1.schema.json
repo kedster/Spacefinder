@@ -1,0 +1,551 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:spacefinder:evidence-transfer:1",
+  "title": "SpaceFinder evidence transfer 1.0.0 (review draft)",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/manifest"
+    },
+    {
+      "$ref": "#/$defs/page"
+    },
+    {
+      "$ref": "#/$defs/unavailable"
+    }
+  ],
+  "$defs": {
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+    },
+    "sourceId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 48,
+      "pattern": "^[a-z][a-z0-9-]*$"
+    },
+    "rev": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 160,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+    },
+    "digest": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "stamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2147483647
+    },
+    "scope": {
+      "type": "object",
+      "properties": {
+        "scopeId": {
+          "$ref": "#/$defs/id"
+        },
+        "policyRevision": {
+          "$ref": "#/$defs/rev"
+        },
+        "profile": {
+          "enum": [
+            "inventory-name-v1",
+            "approved-metadata-v1"
+          ]
+        }
+      },
+      "required": [
+        "scopeId",
+        "policyRevision",
+        "profile"
+      ],
+      "additionalProperties": false
+    },
+    "value": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "text"
+            },
+            "value": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "integer"
+            },
+            "value": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80,
+              "pattern": "^-?(0|[1-9][0-9]*)$"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "decimal"
+            },
+            "value": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80,
+              "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "boolean"
+            },
+            "value": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "timestamp"
+            },
+            "value": {
+              "$ref": "#/$defs/stamp"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "code"
+            },
+            "value": {
+              "$ref": "#/$defs/id"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "null"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "provenance": {
+      "type": "object",
+      "properties": {
+        "extractor": {
+          "$ref": "#/$defs/id"
+        },
+        "extractorRevision": {
+          "$ref": "#/$defs/rev"
+        },
+        "origin": {
+          "enum": [
+            "observed",
+            "inferred",
+            "human-corrected"
+          ]
+        },
+        "observedAt": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/stamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "extractor",
+        "extractorRevision",
+        "origin",
+        "observedAt"
+      ],
+      "additionalProperties": false
+    },
+    "upsert": {
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "upsert"
+        },
+        "ordinal": {
+          "$ref": "#/$defs/seq"
+        },
+        "recordId": {
+          "$ref": "#/$defs/id"
+        },
+        "recordRevision": {
+          "$ref": "#/$defs/rev"
+        },
+        "evidenceId": {
+          "$ref": "#/$defs/id"
+        },
+        "evidenceRevision": {
+          "$ref": "#/$defs/rev"
+        },
+        "fieldId": {
+          "$ref": "#/$defs/id"
+        },
+        "value": {
+          "$ref": "#/$defs/value"
+        },
+        "provenance": {
+          "$ref": "#/$defs/provenance"
+        },
+        "evidenceDigest": {
+          "$ref": "#/$defs/digest"
+        }
+      },
+      "required": [
+        "op",
+        "ordinal",
+        "recordId",
+        "recordRevision",
+        "evidenceId",
+        "evidenceRevision",
+        "fieldId",
+        "value",
+        "provenance",
+        "evidenceDigest"
+      ],
+      "additionalProperties": false
+    },
+    "tombstone": {
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "tombstone"
+        },
+        "ordinal": {
+          "$ref": "#/$defs/seq"
+        },
+        "recordId": {
+          "$ref": "#/$defs/id"
+        },
+        "evidenceId": {
+          "$ref": "#/$defs/id"
+        },
+        "previousEvidenceRevision": {
+          "$ref": "#/$defs/rev"
+        },
+        "reason": {
+          "enum": [
+            "removed",
+            "withdrawn"
+          ]
+        }
+      },
+      "required": [
+        "op",
+        "ordinal",
+        "recordId",
+        "evidenceId",
+        "previousEvidenceRevision",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "manifest": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "manifest"
+        },
+        "schemaVersion": {
+          "const": "1.0.0"
+        },
+        "producer": {
+          "const": "spacefinder"
+        },
+        "sourceId": {
+          "$ref": "#/$defs/sourceId"
+        },
+        "scope": {
+          "$ref": "#/$defs/scope"
+        },
+        "snapshotId": {
+          "$ref": "#/$defs/id"
+        },
+        "state": {
+          "enum": [
+            "ready",
+            "empty"
+          ]
+        },
+        "snapshotStatus": {
+          "const": "completed"
+        },
+        "mode": {
+          "enum": [
+            "full",
+            "delta"
+          ]
+        },
+        "baseSnapshotId": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "completedAt": {
+          "$ref": "#/$defs/stamp"
+        },
+        "eventCount": {
+          "$ref": "#/$defs/seq"
+        },
+        "pageDigests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/digest"
+          },
+          "maxItems": 1000,
+          "minItems": 0
+        },
+        "snapshotDigest": {
+          "$ref": "#/$defs/digest"
+        }
+      },
+      "required": [
+        "kind",
+        "schemaVersion",
+        "producer",
+        "sourceId",
+        "scope",
+        "snapshotId",
+        "state",
+        "snapshotStatus",
+        "mode",
+        "baseSnapshotId",
+        "completedAt",
+        "eventCount",
+        "pageDigests",
+        "snapshotDigest"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "full"
+              }
+            },
+            "required": [
+              "mode"
+            ]
+          },
+          "then": {
+            "properties": {
+              "baseSnapshotId": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "baseSnapshotId": {
+                "$ref": "#/$defs/id"
+              },
+              "state": {
+                "const": "ready"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "empty"
+              }
+            },
+            "required": [
+              "state"
+            ]
+          },
+          "then": {
+            "properties": {
+              "mode": {
+                "const": "full"
+              },
+              "eventCount": {
+                "const": 0
+              },
+              "pageDigests": {
+                "type": "array", "maxItems": 0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "page": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "page"
+        },
+        "schemaVersion": {
+          "const": "1.0.0"
+        },
+        "producer": {
+          "const": "spacefinder"
+        },
+        "sourceId": {
+          "$ref": "#/$defs/sourceId"
+        },
+        "scope": {
+          "$ref": "#/$defs/scope"
+        },
+        "snapshotId": {
+          "$ref": "#/$defs/id"
+        },
+        "pageIndex": {
+          "$ref": "#/$defs/seq"
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/upsert"
+              },
+              {
+                "$ref": "#/$defs/tombstone"
+              }
+            ]
+          },
+          "maxItems": 100,
+          "minItems": 1
+        },
+        "nextCursor": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 320,
+              "pattern": "^[A-Za-z0-9._~-]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pageDigest": {
+          "$ref": "#/$defs/digest"
+        }
+      },
+      "required": [
+        "kind",
+        "schemaVersion",
+        "producer",
+        "sourceId",
+        "scope",
+        "snapshotId",
+        "pageIndex",
+        "events",
+        "nextCursor",
+        "pageDigest"
+      ],
+      "additionalProperties": false
+    },
+    "unavailable": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "unavailable"
+        },
+        "schemaVersion": {
+          "const": "1.0.0"
+        },
+        "producer": {
+          "const": "spacefinder"
+        },
+        "reason": {
+          "enum": [
+            "unavailable",
+            "refreshing",
+            "stale",
+            "unsupported",
+            "cursor-expired"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "schemaVersion",
+        "producer",
+        "reason"
+      ],
+      "additionalProperties": false
+    }
+  }
+}
