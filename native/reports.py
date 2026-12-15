@@ -58,8 +58,23 @@ def search_regex(query):
         raise ValueError(f"Invalid search expression: {exc}") from exc
 
 
+def file_type_where(file_types):
+    """SQL union of explicit file-type chips; ISO is distinct from Archives."""
+    if not file_types:
+        return "", []
+    clauses, values = [], []
+    categories = tuple(dict.fromkeys(name for name in file_types if name != "ISO"))
+    if categories:
+        clauses.append("(f.cat IN (" + ",".join("?" for _ in categories) + ") AND COALESCE(f.ext,'')<>'iso')")
+        values.extend(categories)
+    if "ISO" in file_types:
+        clauses.append("f.ext='iso'")
+    return "(" + " OR ".join(clauses) + ")", values
+
+
 def file_rows(db, *, query="", category="All", extension=None, filters=None, scope=None, report=None,
-              older_days=365, age_by="modified", limit=None, order="size"):
+              older_days=365, age_by="modified", limit=None, order="size",
+              file_types=(), min_size=0, max_mtime=None):
     """Yield indexed files; text, full paths, globs and re: patterns are supported."""
     modern = is_current(db)
     ctes = []
@@ -90,6 +105,16 @@ def file_rows(db, *, query="", category="All", extension=None, filters=None, sco
     if extension is not None:
         terms.append("f.ext=?")
         where_args.append(extension.lower().lstrip("."))
+    type_sql, type_params = file_type_where(file_types)
+    if type_sql:
+        terms.append(type_sql)
+        where_args.extend(type_params)
+    if min_size:
+        terms.append("f.size>=?")
+        where_args.append(min_size)
+    if max_mtime is not None:
+        terms.append("f.mtime<=?")
+        where_args.append(max_mtime)
     age_column = access if age_by == "accessed" else "f.mtime"
     if report == "Old files":
         terms.append(f"{age_column}<=?")

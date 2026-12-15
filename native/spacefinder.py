@@ -19,7 +19,7 @@ from features import human
 from scan_core import CATEGORIES, DB_PATH, ScanFilter, Scanner, connect, is_current
 from commands import cli, portable_directory
 from desktop_tools import DesktopTools
-from reports import display_date, file_rows, has_index, save_snapshot, scan_details
+from reports import display_date, file_rows, file_type_where, has_index, save_snapshot, scan_details
 from searches import SearchCriteria, SearchStore
 from windows_disk import io_path, shell_action
 
@@ -112,7 +112,7 @@ class App(DesktopTools, tk.Tk):
         self._folder_sort = ("size", True)
         self._result_rows = {}
         self._extension = None
-        self.iso_only = tk.BooleanVar(value=False)
+        self._type_scope = False
         self._category_totals = {}
         self.scanner = None
         self.stack = []  # (dir_id, name) breadcrumb
@@ -184,16 +184,27 @@ class App(DesktopTools, tk.Tk):
             box = ttk.Combobox(group, textvariable=var, values=vals, state="readonly", width=w)
             box.pack(side="left")
             box.bind("<<ComboboxSelected>>", self.on_filter_change)
-        self.iso_btn = ttk.Checkbutton(opts, text="ISO files in this folder", variable=self.iso_only,
-                                       command=self._toggle_iso)
-        groups.append(self.iso_btn)
         for label, command in (("Reset view", self.reset_view), ("Find duplicates", self.find_dupes),
                                ("Similar images", self.find_similar)):
             groups.append(ttk.Button(opts, text=label, command=command))
         opts.bind("<Configure>", lambda e: self._wrap_filters(groups, e.width))
+        type_filters = self.type_filters = ttk.Frame(self)
+        type_filters.pack(fill="x", padx=6, pady=2)
+        type_colors = {**CAT_COLOR, "ISO": "#6f68c3"}
+        self.cat_vars = {name: tk.BooleanVar(value=False) for name in type_colors}
+        self.type_buttons = {
+            name: tk.Checkbutton(type_filters, text=name, variable=self.cat_vars[name],
+                                 indicatoron=False, takefocus=True, bg="#444444", fg="white",
+                                 selectcolor=color, activebackground=color, activeforeground="white",
+                                 padx=6, command=self._toggle_file_type)
+            for name, color in type_colors.items()
+        }
+        self.iso_btn = self.type_buttons["ISO"]
+        chip_row = [*self.type_buttons.values()]
+        type_filters.bind("<Configure>", lambda e: self._wrap_filters(chip_row, e.width))
+        self._wrap_filters(chip_row, type_filters.winfo_reqwidth())
         self.legend = ttk.Frame(self)
         self.legend.pack(fill="x", padx=6, pady=2)
-        self.cat_vars = {c: tk.BooleanVar(value=True) for c in CAT_COLOR}
         self._build_legend()
 
         pane = ttk.PanedWindow(self, orient="vertical")
@@ -430,7 +441,7 @@ class App(DesktopTools, tk.Tk):
         if len(self.stack) > 1:
             self.stack.pop()
             self.reset_view()
-            if self.iso_only.get():
+            if self._type_scope:
                 self.search()
 
     def _debounce_redraw(self):
@@ -444,12 +455,8 @@ class App(DesktopTools, tk.Tk):
         mode = self.color_mode.get()
         self._legend_state = (mode, len(self._owners))
         if mode == "Type":
-            for cat, color in CAT_COLOR.items():
-                tk.Checkbutton(self.legend, text=f"{cat}  {human(self._category_totals[cat])}" if cat in self._category_totals else cat,
-                               variable=self.cat_vars[cat], indicatoron=False,
-                               bg="#444444", fg="white", selectcolor=color, activebackground=color,
-                               activeforeground="white", padx=6, command=self.on_filter_change).pack(side="left", padx=1)
-        elif mode == "Age":
+            return  # File-type buttons remain visible in all color modes.
+        if mode == "Age":
             for (_, color), text in zip(AGE_COLORS, AGE_LABELS):
                 tk.Label(self.legend, text=text, bg=color, fg="white", padx=6).pack(side="left", padx=1)
         else:
@@ -471,6 +478,8 @@ class App(DesktopTools, tk.Tk):
         if self._legend_state[0] != self.color_mode.get():
             self._build_legend()
         self.redraw()
+        if self._type_scope:
+            self.search()
 
     def redraw(self):
         c = self.canvas
@@ -491,12 +500,12 @@ class App(DesktopTools, tk.Tk):
         if items is not None:
             return items
         days = AGE_FILTERS[self.min_age.get()]
-        sql = "SELECT name, cat, size, mtime FROM files WHERE dir=? AND size>0 AND size>=? AND mtime<=?"
+        sql = "SELECT name, cat, size, mtime FROM files f WHERE dir=? AND size>0 AND size>=? AND mtime<=?"
         args = [did, SIZE_FILTERS[self.min_size.get()], time.time() - days * 86400 if days else 1e18]
-        hidden = [cat for cat, var in self.cat_vars.items() if not var.get()]
-        if hidden:
-            sql += f" AND cat NOT IN ({','.join('?' * len(hidden))})"
-            args += hidden
+        type_sql, type_args = file_type_where(self.selected_types())
+        if type_sql:
+            sql += " AND " + type_sql
+            args += type_args
         sql += " ORDER BY size DESC LIMIT ?"
         args.append(nfiles)
         items = [(s, ("dir", d, n)) for d, n, s in
@@ -702,7 +711,7 @@ class App(DesktopTools, tk.Tk):
         if chain:
             self.stack = chain
             self.reset_view()
-            if self.iso_only.get():
+            if self._type_scope:
                 self.search()
 
     def folder_context(self, e):
@@ -747,7 +756,7 @@ class App(DesktopTools, tk.Tk):
         iid = self.ttree.identify_row(e.y)
         text = self.ttree.item(iid)["text"] if iid else ""
         if text.startswith(".") or text == "(none)":
-            self.iso_only.set(False)
+            self._clear_file_types()
             self.q.set("")
             self._extension = text[1:] if text.startswith(".") else ""
             self.cat.set("All")
@@ -826,22 +835,43 @@ class App(DesktopTools, tk.Tk):
     def search_criteria(self):
         return SearchCriteria(self.q.get(), self.cat.get(), self._extension, self.result_filters)
 
+    def selected_types(self):
+        return tuple(name for name, var in self.cat_vars.items() if var.get())
+
+    def _clear_file_types(self):
+        self._type_scope = False
+        for var in self.cat_vars.values():
+            var.set(False)
+        self._cc.clear()
+        self.redraw()
+
     def search_args(self):
         args = self.search_criteria().search_args()
-        if self.iso_only.get() and self.stack:
-            args.update(extension="iso", scope=self.stack[-1][0])
+        if self._type_scope and self.stack:
+            days = AGE_FILTERS[self.min_age.get()]
+            args.update(file_types=self.selected_types(), scope=self.stack[-1][0],
+                        min_size=SIZE_FILTERS[self.min_size.get()],
+                        max_mtime=time.time() - days * 86400 if days else None)
         return args
 
-    def _toggle_iso(self):
+    def _toggle_file_type(self):
+        if not self._type_scope:
+            # Starting with the shared chips clears a saved single-type constraint.
+            self.cat.set("All")
+            self._extension = None
+        self._type_scope = True
         self.tabs.select(self.results_tab)
-        self.search()
+        self.on_filter_change()
 
     def run_search(self):
+        # Preserve the existing global search when no type buttons are active.
+        if not self.selected_types():
+            self._type_scope = False
         self.search(remember=True)
         self.tabs.select(self.results_tab)
 
     def restore_search(self, criteria):
-        self.iso_only.set(False)
+        self._clear_file_types()
         self.q.set(criteria.query)
         self.cat.set(criteria.category)
         self._extension = criteria.extension
@@ -887,7 +917,7 @@ class App(DesktopTools, tk.Tk):
             self.pv_img.image = None
             self.pv_info.configure(text="")
             self._set_text("")
-        if remember and not self.iso_only.get():
+        if remember and not self._type_scope:
             try:
                 self.search_store.remember(criteria)
             except sqlite3.Error as exc:
