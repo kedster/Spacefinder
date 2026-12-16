@@ -21,10 +21,11 @@ from scan_core import CATEGORIES, DB_PATH, ScanFilter, Scanner, connect, is_curr
 from commands import cli, portable_directory
 from desktop_tools import DesktopTools
 from reports import display_date, file_rows, file_type_where, has_index, save_snapshot, scan_details
-from searches import SearchCriteria, SearchStore
+from searches import RESULT_LIMIT, SearchCriteria, SearchStore, SearchWorker
 from windows_disk import io_path, shell_action
 
 MAX_FILE_TILES = 300
+SYNC_SEARCH_LIMIT = 256
 
 CAT_COLOR = {
     "Pictures": "#e8833a", "Videos": "#d64545", "Audio": "#9b59b6",
@@ -132,6 +133,7 @@ class App(DesktopTools, tk.Tk):
         self._vw = self._vh = 1
         self.zoom, self.ox, self.oy = 1.0, 0.0, 0.0
         self._search_job = None
+        self._search_worker = None
         self._redraw_job = None
         self._pv_path = None
         self._build()
@@ -166,6 +168,9 @@ class App(DesktopTools, tk.Tk):
         entry = ttk.Entry(search, textvariable=self.q, width=10)
         entry.pack(side="left", padx=4, fill="x", expand=True)
         entry.bind("<Return>", lambda e: self.run_search())
+        entry.bind("<Escape>", self.stop_current_search)
+        self.stop_search = ttk.Button(search, text="Stop search", state="disabled", command=self.stop_current_search)
+        self.stop_search.pack(side="left", padx=2)
         self.cat = tk.StringVar(value="All")
         cb = ttk.Combobox(search, textvariable=self.cat, state="readonly", width=12,
                           values=["All"] + list(CATEGORIES) + ["Other"])
@@ -247,6 +252,7 @@ class App(DesktopTools, tk.Tk):
         self.tree.bind("<Double-1>", self.open_result)
         self.tree.bind("<<TreeviewSelect>>", self.on_result_select)
         self.tree.bind("<Button-3>", self.result_context)
+        self.tree.bind("<Escape>", self.stop_current_search)
         self.tree.bind("<Delete>", lambda _: self.recycle_selected([self._result_rows[iid].path
                        for iid in self.tree.selection() if iid in self._result_rows])
                        if sys.platform == "win32" and self.tree.selection() else None)
@@ -333,6 +339,7 @@ class App(DesktopTools, tk.Tk):
             n = self.db.execute("SELECT file_count FROM dirs WHERE id=?", (top[0],)).fetchone()[0]
         else:
             n = self.db.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        self._search_file_count = n
         summary = self._index_stamp(row[1], skipped) + f" • {n:,} files"
         if self._stale_source:
             summary = f"{self._stale_source} • {summary}"
@@ -476,6 +483,7 @@ class App(DesktopTools, tk.Tk):
 
     def close(self):
         self.cancel_scan()
+        self.cancel_search()
         self.thumbs.close()
         self.db.close()
         self.destroy()
@@ -879,9 +887,22 @@ class App(DesktopTools, tk.Tk):
     # ---- search ----
     def _schedule_search(self, *_):
         self._extension = None
+        self.cancel_search()
+        self._search_job = self.after(150, self.search)
+
+    def stop_current_search(self, event=None):
+        if self._search_worker or self._search_job:
+            self.cancel_search()
+            self.stop_search.configure(text="Stopped")
+
+    def cancel_search(self):
         if self._search_job:
             self.after_cancel(self._search_job)
-        self._search_job = self.after(150, self.search)
+            self._search_job = None
+        if self._search_worker:
+            self._search_worker.cancelled.set()
+            self._search_worker = None
+            self.stop_search.state(["disabled"])
 
     def search_criteria(self):
         if self._type_scope and self.stack:
@@ -961,9 +982,8 @@ class App(DesktopTools, tk.Tk):
         self.tabs.select(self.results_tab)
 
     def search(self, *, remember=False):
-        if self._search_job:
-            self.after_cancel(self._search_job)
-            self._search_job = None
+        self.cancel_search()
+        self.stop_search.configure(text="Stop search")
         if not self.stack:
             return
         selected = {self._result_rows[i].path for i in self.tree.selection() if i in self._result_rows}
@@ -974,36 +994,77 @@ class App(DesktopTools, tk.Tk):
         retained = []
         thumbs = 0
         criteria = self.search_criteria()
-        try:
-            for row in file_rows(self.db, limit=1000, **self.search_args()):
-                iid = self.tree.insert("", "end", text=row.name, values=(human(row.size), row.category, row.folder))
-                self._result_rows[iid] = row
-                if row.path in selected:
-                    retained.append(iid)
-                if focus and focus.path == row.path:
-                    self.tree.focus(iid)
-                if row.category in ("Pictures", "Videos") and thumbs < 150:
-                    thumbs += 1
-                    img = self.thumbs.get(row.path, 40, lambda im, i=iid: self._set_row_image(i, im))
-                    if img:
-                        self.tree.item(iid, image=img)
-        except ValueError as exc:
-            self.status.set(str(exc))
-            return
-        self.tree.selection_set(retained)
-        self.tree.yview_moveto(scroll_y)
-        self.tree.xview_moveto(scroll_x)
-        if not retained and self._pv_path:
-            self._pv_path = None
-            self.pv_img.configure(image="")
-            self.pv_img.image = None
-            self.pv_info.configure(text="")
-            self._set_text("")
-        if remember and not self._type_scope:
+        args = self.search_args()
+
+        def insert(row):
+            nonlocal thumbs
+            iid = self.tree.insert("", "end", text=row.name, values=(human(row.size), row.category, row.folder))
+            self._result_rows[iid] = row
+            if row.path in selected:
+                retained.append(iid)
+            if focus and focus.path == row.path and not self.tree.selection():
+                self.tree.focus(iid)
+            if row.category in ("Pictures", "Videos") and thumbs < 150:
+                thumbs += 1
+                img = self.thumbs.get(row.path, 40, lambda im, i=iid: self._set_row_image(i, im))
+                if img:
+                    self.tree.item(iid, image=img)
+
+        def finish():
+            # Let user interaction during a streamed search take precedence.
+            if not self.tree.selection():
+                self.tree.selection_set(retained)
+                if not self.tree.yview()[0]:
+                    self.tree.yview_moveto(scroll_y)
+                self.tree.xview_moveto(scroll_x)
+                if not retained and self._pv_path:
+                    self._pv_path = None
+                    self.pv_img.configure(image="")
+                    self.pv_img.image = None
+                    self.pv_info.configure(text="")
+                    self._set_text("")
+            if remember and not criteria.folders:
+                try:
+                    self.search_store.remember(criteria)
+                except sqlite3.Error as exc:
+                    self.status.set(f"Could not remember this search: {exc}")
+
+        # Avoid thread startup and polling overhead for tiny indexes.
+        if self._search_file_count <= SYNC_SEARCH_LIMIT:
             try:
-                self.search_store.remember(criteria)
-            except sqlite3.Error as exc:
-                self.status.set(f"Could not remember this search: {exc}")
+                for row in file_rows(self.db, limit=RESULT_LIMIT, **args):
+                    insert(row)
+            except (ValueError, sqlite3.Error) as exc:
+                self.status.set(str(exc))
+                return
+            finish()
+            return
+        worker = self._search_worker = SearchWorker(self.db_path, args)
+        self.stop_search.state(["!disabled"])
+        worker.start()
+        self._search_job = self.after_idle(self._pump_search, worker, insert, finish)
+
+    def _pump_search(self, worker, insert, finish):
+        if self._search_worker is not worker:
+            return
+        self._search_job = None
+        deadline = time.perf_counter() + 0.006
+        while time.perf_counter() < deadline:
+            try:
+                row = worker.rows.get_nowait()
+            except queue.Empty:
+                self._search_job = self.after(2, self._pump_search, worker, insert, finish)
+                return
+            if row is None or isinstance(row, Exception):
+                self._search_worker = None
+                self.stop_search.state(["disabled"])
+                if row is None:
+                    finish()
+                else:
+                    self.status.set(str(row))
+                return
+            insert(row)
+        self._search_job = self.after_idle(self._pump_search, worker, insert, finish)
 
     def _set_row_image(self, iid, img):
         if self.tree.exists(iid):

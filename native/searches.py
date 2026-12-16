@@ -1,14 +1,59 @@
-"""Local search history and named result filters."""
+"""Cancellable index searches, local search history and named result filters."""
 import json
 import os
+import queue
 import sqlite3
+import threading
+import time
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
+from reports import file_rows
 from scan_core import SEARCH_STORE_SUFFIX, ScanFilter
 
 HISTORY_LIMIT = 20
+RESULT_LIMIT = 1000
+
+
+class SearchWorker(threading.Thread):
+    """Read a single snapshot without touching Tk or its SQLite connection."""
+
+    def __init__(self, index_path, args):
+        super().__init__(daemon=True)
+        self.index_path = index_path
+        self.args = args
+        self.cancelled = threading.Event()
+        self.rows = queue.SimpleQueue()  # bounded by RESULT_LIMIT
+
+    def run(self):
+        try:
+            uri = Path(self.index_path).absolute().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
+                # Also interrupt queries that scan many rows before a match.
+                db.set_progress_handler(self.cancelled.is_set, 500)
+                db.execute("BEGIN")
+                # Publish the first hit immediately, then group work to avoid
+                # contending with Tk at every SQLite step and redraw.
+                batch = []
+                publish_at = 0
+                for row in file_rows(db, limit=RESULT_LIMIT, **self.args):
+                    if self.cancelled.is_set():
+                        return
+                    batch.append(row)
+                    if len(batch) >= 256 or time.monotonic() >= publish_at:
+                        for result in batch:
+                            self.rows.put(result)
+                        batch.clear()
+                        publish_at = time.monotonic() + 0.025
+                for result in batch:
+                    self.rows.put(result)
+        except (sqlite3.Error, ValueError, OSError) as exc:
+            if not self.cancelled.is_set():
+                self.rows.put(exc)
+        finally:
+            self.rows.put(None)
 
 
 @dataclass(frozen=True)
