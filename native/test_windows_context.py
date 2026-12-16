@@ -26,6 +26,12 @@ class WindowsContextTests(unittest.TestCase):
                           event_time=self.start.isoformat(), message="private text")
         self.batch = dict(System=[self.event], Application=[], Processes=[self.process])
 
+    def test_windows_round_trip_timestamps(self):
+        self.assertEqual(win.instant("2026-12-15T23:57:02.0123456Z"), "2026-12-15T23:57:02.012Z")
+        row = dict(self.process, started="2026-12-15T17:57:02.0123456-06:00")
+        item = win.observation("Processes", row, win.vp.utc(self.now))
+        self.assertEqual(item["started"], "2026-12-15T23:57:02.012Z")
+
     def test_rollover_recovery_and_pid_reuse(self):
         path = self.home / "observations.db"
         with closing(sqlite3.connect(path)) as db, db:

@@ -68,6 +68,9 @@ def collect():
 
 
 def instant(value):
+    # .NET round-trip timestamps contain seven fractional digits. Python
+    # 3.10 accepts only three or six. Keep microseconds until UTC conversion.
+    value = re.sub(r"(\.\d{6})\d(?=Z$|[+-]\d\d:\d\d$)", r"\1", value)
     moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if moment.tzinfo is None:
         raise ValueError("missing offset")
