@@ -139,7 +139,7 @@ class Thumbs:
         self.waiting = {}
         self.done = queue.Queue()
         self.pool = ThreadPoolExecutor(4)
-        self.polling = False
+        self.poll_job = None
 
     def get(self, path, size, cb=None):
         key = (path, size)
@@ -152,14 +152,24 @@ class Thumbs:
             self.waiting[key].append(cb)
             return None
         self.waiting[key] = [cb]
-        self.pool.submit(self._work, key)
-        if not self.polling:
-            self.polling = True
-            self.root.after(80, self._pump)
+        self.pool.submit(self._work, self.done, key)
+        if self.poll_job is None:
+            self.poll_job = self.root.after(80, self._pump)
         return None
 
-    def _work(self, key):
-        self.done.put((key, render_thumb(*key)))
+    @staticmethod
+    def _work(done, key):
+        # A slow render can finish after the desktop closes. Only retain
+        # the output queue and the path, never the Tk root or callbacks.
+        done.put((key, render_thumb(*key)))
+
+    def close(self):
+        if self.poll_job is not None:
+            self.root.after_cancel(self.poll_job)
+            self.poll_job = None
+        self.pool.shutdown(wait=False, cancel_futures=True)
+        self.waiting.clear()
+        self.cache.clear()
 
     def _pump(self):
         try:
@@ -182,10 +192,7 @@ class Thumbs:
                             pass
         except queue.Empty:
             pass
-        if self.waiting:
-            self.root.after(80, self._pump)
-        else:
-            self.polling = False
+        self.poll_job = self.root.after(80, self._pump) if self.waiting else None
 
 
 # ---- preview helpers ----

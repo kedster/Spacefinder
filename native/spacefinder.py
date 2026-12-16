@@ -3,6 +3,7 @@
 Run: python spacefinder.py   (Python 3.9+; optional: Pillow for thumbnails/similar images, ffmpeg for video)
 """
 import colorsys
+import gc
 import zlib
 import os
 import queue
@@ -92,6 +93,9 @@ def squarify(items, x, y, w, h):
 
 class App(DesktopTools, tk.Tk):
     def __init__(self, db_path=None):
+        # On a second launch in this interpreter, collect destroyed Tk
+        # widgets on their owning thread before starting background work.
+        gc.collect()
         super().__init__()
         self.title("Spacefinder")
         self.geometry("1300x860")
@@ -426,6 +430,7 @@ class App(DesktopTools, tk.Tk):
 
     def close(self):
         self.cancel_scan()
+        self.thumbs.close()
         self.db.close()
         self.destroy()
 
