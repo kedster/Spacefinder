@@ -40,7 +40,21 @@ def checksum(path):
     return digest.hexdigest()
 
 
-def schema(db, snapshot):
+def attribute_types(attributes):
+    """Resolve the union of the explicitly registered per-catalog definitions."""
+    import catalog_delivery
+    import windows_context
+    types = {}
+    for fields in attributes.values():
+        catalog_delivery.definitions(fields)
+        for name, kind in fields.items():
+            if (name in windows_context.FIELDS or name in {"id", "folder", "subject", "parent_iri", "object"}
+                    or types.setdefault(name, kind) != kind):
+                raise vp.Incomplete("attribute_collision")
+    return types
+
+
+def schema(db, snapshot, attributes=None):
     if not re.fullmatch("[0-9a-f]{32}", snapshot):
         raise ValueError("invalid snapshot")
     db.executescript("""
@@ -55,22 +69,27 @@ def schema(db, snapshot):
             file_count INTEGER, own_size INTEGER, own_count INTEGER, empty INTEGER, depth INTEGER,
             seen INTEGER, skipped INTEGER, links INTEGER, mtime REAL, atime REAL);
         CREATE TABLE predicates(field TEXT PRIMARY KEY, iri TEXT UNIQUE, datatype TEXT);
+        CREATE TABLE attributes(node INTEGER, field TEXT, value NOT NULL,
+                                PRIMARY KEY(node,field)) WITHOUT ROWID;
     """)
+    types = {**TYPES, **(attributes or {})}
     datatypes = {"text": "string", "timestamp": "dateTime", "decimal": "double"}
     db.executemany("INSERT INTO predicates VALUES (?,?,?)", [
         (key, NS + key, None if key == "parent" else XSD + datatypes.get(kind, kind))
-        for key, kind in TYPES.items()])
+        for key, kind in types.items()])
     # Materialize observations once. Project triples on demand instead of
     # duplicating every subject IRI and full parent path for every literal.
     prefix = NS + snapshot + ":"
+    columns = "".join(f""", (SELECT value FROM attributes WHERE node=n.id AND field='{key}') AS "{key}" """
+                      for key in (attributes or {}))
     db.execute(rf"""CREATE VIEW records AS SELECT n.*, c.scanned,
         '{prefix}' || n.id AS subject,
         '{prefix}' || n.parent AS parent_iri,
         CASE WHEN n.kind='folder' THEN n.folder WHEN d.folder IS NOT NULL
              THEN rtrim(d.folder, '/\') || CASE WHEN instr(d.folder,'\') THEN '\' ELSE '/' END
-                  || n.name END AS path
+                  || n.name END AS path {columns}
         FROM nodes n JOIN catalogs c ON c.catalog=n.catalog LEFT JOIN nodes d ON d.id=n.parent""")
-    cases = " ".join(f"WHEN '{key}' THEN r.{key if key != 'parent' else 'parent_iri'}" for key in TYPES)
+    cases = " ".join(f"""WHEN '{key}' THEN r."{key if key != 'parent' else 'parent_iri'}" """ for key in types)
     db.execute(f"""CREATE VIEW rdf AS SELECT r.subject, p.iri AS predicate,
         CASE p.field {cases} END AS object, p.datatype, r.id AS node_id FROM records r
         CROSS JOIN predicates p WHERE object IS NOT NULL""")
@@ -81,7 +100,7 @@ def check_scope(value):
         raise vp.Incomplete("excluded_volume")
 
 
-def native(db, alias, catalog):
+def native(db, alias, catalog, optional=None):
     tables = {r[0] for r in db.execute(f"SELECT name FROM {alias}.sqlite_schema WHERE type='table'")}
     if not {"files", "dirs", "meta", "scan_info"} <= tables:
         raise vp.Incomplete("unknown_schema")
@@ -104,29 +123,53 @@ def native(db, alias, catalog):
         (base, catalog)).rowcount
     identity = "NULL"
     if "inventory_keys" in tables:
-        identity = f"(SELECT hex(identity) FROM {alias}.inventory_keys k WHERE k.dir=f.dir AND k.name=f.name)"
+        expression = "hex(identity)"
+        if "inventory_receipt" in tables:
+            import catalog_delivery
+            (source,), = db.execute(f"SELECT source FROM {alias}.inventory_receipt")
+            db.create_function("stable_id", 1, lambda key: catalog_delivery.item_id(catalog, source, key))
+            expression = "stable_id(identity)"
+        identity = f"(SELECT {expression} FROM {alias}.inventory_keys k WHERE k.dir=f.dir AND k.name=f.name)"
     count = db.execute(f"""INSERT INTO nodes(catalog,kind,parent,name,extension,category,size,
         modified,accessed,system_file,identity,mtime,atime)
         SELECT ?,'file',dir+?,name,ext,cat,size,{DATE.format('mtime')},{DATE.format('atime')},
                system,{identity},mtime,atime FROM {alias}.files f""", (catalog, base)).rowcount
     if folders != directories or count != expected:
         raise vp.Incomplete("catalog_count_mismatch")
+    if optional:
+        import catalog_delivery
+        if not {"inventory_attributes", "inventory_keys", "inventory_receipt"} <= tables:
+            raise vp.Incomplete("missing_attribute_source")
+        if db.execute("SELECT 1 FROM nodes WHERE catalog=? AND kind='file' AND "
+                      "(identity IS NULL OR length(identity)!=64) LIMIT 1", (catalog,)).fetchone():
+            raise vp.Incomplete("missing_stable_identity")
+        db.execute(f"CREATE UNIQUE INDEX items_{alias} ON nodes(identity) WHERE catalog='{catalog}'")
+        fields = ",".join("?" for _ in optional)
+        query = f"""SELECT n.id,a.field,a.value FROM {alias}.inventory_attributes a
+            JOIN nodes n ON n.catalog='{catalog}' AND n.identity=stable_id(a.identity)
+            WHERE a.field IN ({fields})"""
+        for node, key, raw in db.execute(query, tuple(optional)):
+            value = catalog_delivery.typed(optional[key], json.loads(raw))
+            db.execute("INSERT INTO attributes VALUES(?,?,?)", (node, key, value))
     db.execute(f"INSERT INTO catalogs VALUES (?,{DATE.format('?')},?,?,?,?,?,?)",
                (catalog, scanned, count, folders, skipped, links, config, backends))
 
 
-def build(path, sources, inventory, snapshot):
+def build(path, sources, inventory, snapshot, attributes=None):
     if not sources or path.exists():
         raise ValueError("fresh target and registered catalogs required")
     with closing(sqlite3.connect(path.as_uri(), uri=True)) as db, db:
-        schema(db, snapshot)
+        attributes = attributes or {}
+        if attributes.keys() - sources.keys():
+            raise vp.Incomplete("unknown_attribute_catalog")
+        schema(db, snapshot, attribute_types(attributes) if attributes else None)
         db.commit()
         for i, (catalog, src) in enumerate(sources.items()):
             if not re.fullmatch("[a-z][a-z0-9_-]{0,47}", catalog) or catalog == "installation":
                 raise ValueError("invalid catalog")
             alias = f"catalog{i}"
             db.execute(f"ATTACH DATABASE ? AS {alias}", (src.as_uri() + "?mode=ro",))
-            native(db, alias, catalog)
+            native(db, alias, catalog, attributes.get(catalog))
             db.commit()
             db.execute(f"DETACH DATABASE {alias}")
         if inventory is not None:
@@ -208,7 +251,9 @@ def publish(home):
     inventory = home / "inventory.sqlite"
     status = home / "index-status.json"
     prior = json.loads(status.read_bytes()) if status.exists() else {}
-    stamp = revision(sources, inventory, scope)
+    attributes = registration.get("attributes", {})
+    policy = [scope, attributes] if attributes else scope
+    stamp = revision(sources, inventory, policy)
     if prior.get("revision") == stamp:
         data = prior.copy()
         graph = inbox / ("spacefinder-" + data["digest"] + ".sqlite")
@@ -219,7 +264,7 @@ def publish(home):
         snapshot = secrets.token_hex(16)
         with tempfile.TemporaryDirectory(dir=inbox) as folder:
             candidate = Path(folder) / "graph.sqlite"
-            totals = build(candidate, sources, inventory, snapshot)
+            totals = build(candidate, sources, inventory, snapshot, attributes)
             digest = checksum(candidate)
             graph = inbox / ("spacefinder-" + digest + ".sqlite")
             active(home, inbox.parent)
@@ -228,6 +273,7 @@ def publish(home):
                     generation=prior.get("generation", 0)+1, digest=digest, catalogs=totals,
                     bytes=graph.stat().st_size, modifiedNs=str(graph.stat().st_mtime_ns),
                     eligible=sum(r["files"] + r["folders"] for r in totals.values()))
+    data["attributes"] = attributes
     if registration.get("windows") is True:
         import windows_context
         windows = windows_context.publish(inbox, prior.get("windows"), checksum)
@@ -241,7 +287,7 @@ def publish(home):
     raw = vp.b64(vp.encode(data))
     packet = dict(payload=raw, signature=vp.crypto(config["node"], payload=raw,
                   secret=vp.b64(vp.protect(base64.b64decode(config["key"]), decrypt=True))))
-    if stamp != revision(sources, inventory, scope):
+    if stamp != revision(sources, inventory, policy) or json.loads((home / "indexes.json").read_bytes()) != registration:
         raise vp.Incomplete("catalog_changed")
     active(home, inbox.parent)
     vp.save(status, data)

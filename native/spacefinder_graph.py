@@ -58,13 +58,13 @@ def condition(term, fields):
             sql = "(" + sql + " OR category='Videos')"
         return sql, values, "record"
     if term in fields and re.fullmatch("[a-z_]+", term):
-        return ("parent_iri" if term == "parent" else term) + " IS NOT NULL", [], term
+        return ("parent_iri" if term == "parent" else f'"{term}"') + " IS NOT NULL", [], term
     # The term is data, including quotes, wildcards and path separators.
     columns = ["name", "path", "extension", "category", "catalog", "kind", "identity",
                "modified", "accessed", "scanned", "parent_iri"]
     if re.fullmatch(r"[0-9.+-]+", term):
         columns.extend(key for key, kind in fields.items() if kind in ("integer", "decimal", "boolean"))
-    tests = [f"instr(lower({key}),?1)" for key in columns]
+    tests = [f'instr(lower("{key}"),?1)' for key in columns]
     if term in ("true", "false"):
         tests.append("(system_file=1 OR empty=1)" if term == "true" else "(system_file=0 OR empty=0)")
     return "(" + " OR ".join(tests) + ")", [term], "record"

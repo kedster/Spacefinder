@@ -51,6 +51,11 @@ export async function acceptIndex(config, current, save) {
     Date.parse(observedAt) <= Date.now() && until <= Date.parse(observedAt) + 900000 &&
     Date.now() < until && integer(data.bytes) && data.bytes > 0);
   requireValid(JSON.stringify(Object.keys(catalogs).sort()) === JSON.stringify([...binding.catalogs].sort()));
+  requireValid(JSON.stringify(data.attributes ?? {}) === JSON.stringify(binding.attributes ?? {}));
+  for (const [alias, definitions] of Object.entries(data.attributes ?? {})) {
+    requireValid(Object.hasOwn(catalogs, alias));
+    for (const [key,type] of Object.entries(definitions)) requireValid(spec.fields[key] === type);
+  }
   let count = 0;
   for (const c of Object.values(catalogs)) {
     requireValid([c.files, c.folders, c.skipped, c.links].every(integer) && Number.isFinite(Date.parse(c.scanned)));
