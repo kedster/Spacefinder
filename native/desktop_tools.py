@@ -51,14 +51,14 @@ def vortex_status(home, receiver):
         if head["until"] <= time.time() * 1000:
             return "The last verified graph has expired"
         proof = head["receipt"]
-        if (proof["snapshot_id"] != status["snapshotId"] or head["count"] != status["eligible"]
+        if (head.get("fileSnapshot", proof["snapshot_id"]) != status["snapshotId"] or head["count"] != status["eligible"]
                 or proof["applied_revision"] != proof["observed_revision"]):
             return "Waiting for Vortex to apply the new inventory"
         if indexed:
             catalogs = status["catalogs"]
             if (proof["field_registry_version"] != "spacefinder-index-v3"
-                    or proof["graph_digest"] != status["digest"]
-                    or proof["applied_revision"] != status["revision"]
+                    or head.get("fileDigest", proof["graph_digest"]) != status["digest"]
+                    or head.get("fileRevision", proof["applied_revision"]) != status["revision"]
                     or head["catalogs"] != catalogs or not catalogs
                     or sum(c["files"] + c["folders"] for c in catalogs.values()) != head["count"]):
                 return "Waiting for Vortex to verify the indexed records"
@@ -67,6 +67,13 @@ def vortex_status(home, receiver):
                 rows.append(f"{name} · {c['files']:,} files · {c['folders']:,} folders · {c['scanned'][:10]}")
             gaps = sum(c["skipped"] for c in catalogs.values())
             rows.append(f"{gaps:,} skipped during scanning · Disk coverage unknown")
+            windows = head.get("windows")
+            if windows:
+                counts = windows["counts"]
+                rows.append(f"Windows · {counts.get('event',0):,} events · {counts.get('alert',0):,} alerts"
+                            f" · {counts.get('process',0):,} process observations (24 h)")
+                rows.extend(f"{name} · {row['state']} · {row.get('last_success','no successful refresh')}"
+                            for name, row in windows["coverage"].items())
             return "\n".join(rows)
         if "profile" not in status:
             return (f"Connected · {head['count']:,} installed file names · Name only\n"
@@ -204,7 +211,8 @@ class DesktopTools:
         status = ttk.Label(panel, justify="left", wraplength=490)
         status.pack(anchor="w", pady=12)
         description = ("Indexed metadata refreshes every 4 minutes. Rescan to update the index.\n"
-                       "In Vortex, try @vortex spacefinder @files, @folders, @logs or @videos."
+                       "In Vortex, try @vortex spacefinder @files, @folders, @logs or @videos.\n"
+                       "Windows context · @events, @alerts, @processes, @process-history or @coverage."
                        if (home / "indexes.json").is_file() else
                        "SpaceFinder installation only · Metadata refreshes every 4 minutes.")
         ttk.Label(panel, text=description, wraplength=490).pack(anchor="w")

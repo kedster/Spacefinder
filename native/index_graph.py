@@ -228,6 +228,14 @@ def publish(home):
                     generation=prior.get("generation", 0)+1, digest=digest, catalogs=totals,
                     bytes=graph.stat().st_size, modifiedNs=str(graph.stat().st_mtime_ns),
                     eligible=sum(r["files"] + r["folders"] for r in totals.values()))
+    if registration.get("windows") is True:
+        import windows_context
+        windows = windows_context.publish(inbox, prior.get("windows"), checksum)
+        data["windows"] = windows
+        data["generation"] = prior.get("generation", 0)+1
+    elif "windows" in data:
+        del data["windows"]
+        data["generation"] += 1
     now = datetime.now(timezone.utc)
     data.update(observedAt=vp.utc(now), expiresAt=vp.utc(now+timedelta(minutes=15)))
     raw = vp.b64(vp.encode(data))
@@ -245,8 +253,15 @@ def retire(inbox, data):
     # Acknowledge before retiring. Keep the previous verified graph available
     # during a handoff. Do not touch any other producer's files.
     head = json.loads((inbox.parent / "spacefinder.head.json").read_bytes())
-    if head.get("state") != "ready" or head["receipt"]["graph_digest"] != data["digest"]:
+    if head.get("state") != "ready" or head.get("fileDigest", head["receipt"]["graph_digest"]) != data["digest"]:
         return
+    accepted = head.get("windows", {}).get("digest")
+    if accepted and data.get("windows"):
+        keep = {accepted, data["windows"]["digest"]}
+        for path in inbox.glob("windows-*.sqlite"):
+            if (re.fullmatch("windows-[a-f0-9]{64}[.]sqlite", path.name)
+                    and path.resolve() == path and path.stem[8:] not in keep):
+                path.unlink()
     current = inbox / ("spacefinder-" + data["digest"] + ".sqlite")
     older = [p for p in inbox.glob("spacefinder-*.sqlite")
              if re.fullmatch("spacefinder-[a-f0-9]{64}[.]sqlite", p.name)
