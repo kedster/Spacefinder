@@ -177,18 +177,24 @@ def _chunks(data):
 
 def _wave(out, raw, file_size, deep):
     end = _number(raw, 4, order="little") + 8
-    if end > file_size:
-        raise _Incomplete
+    inconsistent = end > file_size
+    if inconsistent:
+        out["note"] = "WAV header declares more bytes than the file contains. Duration unverified."
+        end = file_size
     rate = alignment = None
     at = 12
     for name, data, size in _chunks(raw[12:end]):
         at += 8 + size + (size & 1)
+        if name == b"data" and inconsistent:
+            # The sample count cannot be trusted. Keep independently parsed headers.
+            return
         if at > end:
             raise _Incomplete
         if name == b"fmt ":
             kind = _number(data, 0, 2, "little")
             if kind not in (1, 3, 6, 7):
-                raise _Incomplete
+                out["note"] = f"WAV encoding {kind} is unsupported. Checking for embedded tags."
+                continue
             rate = _number(data, 4, 4, "little")
             alignment = _number(data, 12, 2, "little")
             channels = _number(data, 2, 2, "little")
@@ -416,5 +422,5 @@ def extract(row, raw: bytes, deep: bool) -> dict:
             offset = _id3(out, raw, deep) if raw.startswith(b"ID3") else 0
             _mpeg(out, raw[offset:], getattr(row, "size", None) == len(raw))
     except (ValueError, OverflowError):
-        out["note"] = "Metadata is incomplete, unsupported or outside the read limit."
+        out.setdefault("note", "Metadata is incomplete, unsupported or outside the read limit.")
     return out or {"note": "No supported embedded audio or video metadata in this sample."}

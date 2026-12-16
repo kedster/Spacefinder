@@ -74,6 +74,11 @@ class AVTests(unittest.TestCase):
                          title="Demo", artist="Group", duration=0.5, disc="2/3", track="3/10", genre="Rock",
                          tags=["Rock"]))
         self.assertNotIn("duration", read(raw[:-7000]))
+        shortened = read(raw[:-7000])
+        self.assertEqual(shortened["artist"], "Group")
+        self.assertEqual(shortened["codec"], "PCM")
+        self.assertIn("more bytes", shortened["note"])
+        self.assertNotIn("duration", read(raw[:14]))
 
     def test_flac_comments_and_sample_count(self):
         fields = ["TITLE=Sunrise", "ARTIST=Band", "ALBUMARTIST=Collective", "GENRE=Folk", "DATE=2005",
