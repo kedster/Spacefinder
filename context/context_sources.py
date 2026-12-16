@@ -9,6 +9,7 @@ from pathlib import Path
 
 from context_catalog import Catalog, Observation, pathkey
 from context_cli import ADAPTERS, islink
+from transfer_registry import Inventory, SCHEMA as TRANSFER_SCHEMA
 
 COLUMNS = "id,strategy,location,config,state,attempt,last_success,error,records,observations"
 MAX_ROWS=100_000
@@ -51,6 +52,9 @@ def related(a,b):
 
 class FileSource:
     def snapshots(self,source):
+        inventory=source.get("_inventory")
+        if inventory and inventory.excluded(""):
+            raise ValueError("inventory root excluded")
         root=absolute_path(source['location'])
         if not root.is_dir():
             raise ValueError("enrolled root is not an accessible directory")
@@ -66,6 +70,30 @@ class FileSource:
             raise ex
 
         def walk(item):
+            if inventory:
+                # os.walk classifies entries before callers can prune private
+                # paths. Check each name before any metadata or descent.
+                pending=[item]
+                while pending:
+                    parent=pending.pop()
+                    st=parent.lstat()
+                    if islink(parent,st) or not stat.S_ISDIR(st.st_mode):
+                        raise ValueError("inventory directory changed")
+                    visited[parent]=file_revision(st)
+                    for name in os.listdir(parent):
+                        child=parent/name
+                        if inventory.excluded(child.relative_to(root).as_posix()):
+                            continue
+                        info=child.lstat()
+                        if islink(child,info):
+                            raise ValueError("incomplete inventory: linked entry")
+                        if stat.S_ISDIR(info.st_mode):
+                            pending.append(child)
+                        elif stat.S_ISREG(info.st_mode):
+                            yield parent,[name]
+                        else:
+                            raise ValueError("incomplete inventory: unsupported entry")
+                return
             if item.is_file():
                 yield item.parent,[item.name]
                 return
@@ -90,6 +118,7 @@ class FileSource:
                         continue
                     st=p.lstat()
                     if islink(p,st) or not stat.S_ISREG(st.st_mode):
+                        if inventory:raise ValueError("inventory entry changed")
                         continue
                     ext=p.suffix.lower()
                     content="inventory_only"
@@ -113,6 +142,7 @@ class FileSource:
                     later=p.lstat()
                     if islink(p,later) or file_revision(st)!=file_revision(later):
                         raise ValueError("file changed during scan; last complete snapshot retained")
+                    if inventory:inventory.observe(rel,later)
                     if vault:
                         rows.append(Observation("Note identity","root-relative path","provenance"))
                     rows.append(Observation("Extraction status",content,"inventory"))
@@ -122,6 +152,7 @@ class FileSource:
             if islink(path,s) or rev!=file_revision(s):
                 raise ValueError("directory changed during scan; last complete snapshot retained")
         absolute_path(root)
+        if inventory:inventory.finished=True
 
 
 def sql_scalar(v,pk=False):
@@ -253,6 +284,7 @@ class Sources:
                CREATE TEMP TABLE candidate_raw(file TEXT NOT NULL, field TEXT NOT NULL, source TEXT NOT NULL,
                        value TEXT NOT NULL, kind TEXT NOT NULL,PRIMARY KEY(file,field,source,value,kind));
             """)
+            self.db.executescript(TRANSFER_SCHEMA)
         except BaseException:
             self.catalog.close()
             raise
@@ -343,6 +375,7 @@ class Sources:
     def remove(self,id):
         self.status(id)
         with self.db:
+            self.db.execute("DELETE FROM transfer_coverage WHERE source=?",(id,))
             self.db.execute("DELETE FROM files WHERE root=?",("source:"+id,))
             self.db.execute("DELETE FROM exclusions WHERE root=?",("source:"+id,))
             self.db.execute("""UPDATE context_sources SET state='removed',attempt=NULL,last_success=NULL,
@@ -361,6 +394,10 @@ class Sources:
         # Staging tables are private and connection-local. A cancelled or malformed
         # snapshot never modifies live per-source observations.
         try:
+            inventory=None
+            if r["strategy"]=="folder" and r["config"].get("body") is False:
+                inventory=Inventory(self.db,id)
+                r["_inventory"]=inventory
             with self.db:
                 self.db.execute("DELETE FROM candidate_file");self.db.execute("DELETE FROM candidate_raw")
                 with closing(STRATEGIES[r["strategy"]].snapshots(r)) as snapshot:
@@ -394,8 +431,10 @@ class Sources:
             self.db.execute("DELETE FROM raw WHERE file IN (SELECT id FROM files WHERE root=?)",(namespace,))
             self.db.execute("INSERT INTO raw SELECT * FROM candidate_raw")
             active=self.db.execute("SELECT count(*) FROM candidate_raw").fetchone()[0]
+            completed=stamp()
+            if inventory:inventory.commit(self.db,completed,n)
             self.db.execute("""UPDATE context_sources SET state='current',attempt=NULL,last_success=?,
-                            error=NULL,records=?,observations=? WHERE id=?""",(stamp(),n,active,id))
+                            error=NULL,records=?,observations=? WHERE id=?""",(completed,n,active,id))
             self.db.commit()
         except Exception as e:
             self.db.rollback()
