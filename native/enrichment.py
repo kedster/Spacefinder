@@ -1,4 +1,5 @@
 """Scan-time enrichment. Files are read locally. Only the review database is written."""
+from collections import Counter
 from contextlib import closing, nullcontext
 import json
 import os
@@ -7,6 +8,7 @@ import queue
 import re
 import sqlite3
 import threading
+import time
 
 import av_enrichment
 import book_enrichment
@@ -42,6 +44,45 @@ def missing(route, fields, tags, cover):
     values = dict(fields, tags=tags, cover=cover)
     return [name for name in REQUIRED[route].split() if not values.get(name) and
             not (name == "file_count" and values.get(name) == 0)]
+
+
+def explain(selection, cancel, progress):
+    """Aggregate matching records, without opening originals or loading artwork."""
+    counts, gaps, notes = Counter(), Counter(), Counter()
+    with lib.library(selection.index) as db:
+        for i, row in enumerate(selection.rows(db, cancel), 1):
+            if i % 500 == 0:
+                progress(f"Checking saved metadata · {i:,} matches")
+            saved = db.execute("""SELECT route,state,tags,fields,cover IS NOT NULL FROM enriched
+                                WHERE path=? AND size=? AND modified=?""",
+                               (lib.normalized(row.path), row.size, row.modified)).fetchone()
+            if not saved:
+                counts["Pending" if row.extension in ROUTES and not row.system else "Unsupported"] += 1
+                continue
+            route, state, tags, raw, cover = saved
+            counts[state] += 1
+            if state == "Full":
+                continue
+            fields = json.loads(raw)
+            gaps.update(missing(route, fields, tags, cover))
+            if fields.get("note"):
+                notes[fields["note"]] += 1
+    summary = (f"{sum(counts.values()):,} matches · Full {counts['Full']:,} · Partial {counts['Partial']:,} · "
+               f"Unavailable {counts['Unavailable']:,} · Pending {counts['Pending']:,}")
+    if counts["Unsupported"]:
+        summary += f" · Unsupported {counts['Unsupported']:,}"
+    lines = ["Missing fields across partial and unavailable files",
+             "\n".join(f"{name.capitalize()} · {n:,}" for name, n in gaps.most_common()) or "No gaps recorded.",
+             "Reader messages", "\n".join(f"{n:,} × {reason}" for reason, n in notes.most_common()) or
+             "No reader errors recorded. Some files have no embedded descriptive tags.",
+             "Filter by Partial or Unavailable and select a file to see its details. "
+             "Enrichment can only fill fields it finds. Retrying the same unchanged files can leave counts unchanged.",
+             "AI review gives separate opinions and tag suggestions. It does not fill missing source metadata."]
+    if selection.route in ("Music", "Audio"):
+        lines.append("Music needs " + ", ".join(REQUIRED["Music"].split()) + ". "
+                     "For missing artwork, include cover.jpg or folder.png in the album scan. "
+                     "Recordings and sound effects may have no track or album information.")
+    return summary, lines
 
 
 def labels(fields):
@@ -159,8 +200,9 @@ def rows(source, extensions, selected=False):
     marks = ",".join("?" for _ in extensions)
     selection = ("picked p CROSS JOIN files f ON f.dir=p.dir AND f.name=p.name"
                  if selected else "files f")
+    audio = "AND f.cat='Audio'" if all(ROUTES[e] == "Music" for e in extensions) else ""
     sql = f"""SELECT d.path,f.name,f.dir,f.ext,f.cat,f.size,f.mtime,f.atime,f.system
-              FROM {selection} JOIN dirs d ON d.id=f.dir WHERE f.system=0 AND f.ext IN ({marks})"""
+              FROM {selection} JOIN dirs d ON d.id=f.dir WHERE f.system=0 {audio} AND f.ext IN ({marks})"""
     for folder, name, *rest in source.execute(sql, tuple(extensions)):
         if folder and not lib.excluded(folder):
             yield FileRow(os.path.join(folder, name), name, folder, *rest)
@@ -180,7 +222,13 @@ class Enricher(threading.Thread):
         self.preview = queue.Queue(maxsize=128)
         self.allow_preview = scanner is not None
         self.protected = index_artifacts(index)
+        self.scope = "Selection" if selection is not None else "Music" if music_only else "Index"
+        self.started = time.monotonic()
         self.status = "Reading metadata"
+        self.coverage = Counter()
+        self.baseline = None
+        self.pass_progress = (0, 0)
+        self.total = 0
         self.error = False
         self.saved = self.full = self.partial = self.unavailable = self.cached = 0
         self.lap = 0
@@ -207,7 +255,7 @@ class Enricher(threading.Thread):
                 self.error = True
                 self.status = "Metadata interrupted. Check the local index and retry."
         if self.stop.is_set():
-            self.status = "Metadata stopped. Resume with Enrich index."
+            self.status = f"Metadata stopped · {self.saved:,} updates saved. Run enrichment again to resume."
 
     def _prefetch(self, db):
         warm = {}
@@ -248,38 +296,84 @@ class Enricher(threading.Thread):
                 source.execute("CREATE TEMP TABLE picked(dir INTEGER,name TEXT,PRIMARY KEY(dir,name)) WITHOUT ROWID")
                 source.executemany("INSERT OR IGNORE INTO picked VALUES (?,?)",
                                    ((r.directory, r.name) for r in lib.chosen(self.selection, db, self.stop)))
-            # Finish music before larger image or document collections.
-            for group in (("Music",), ("Books",), ("Pictures", "Video", "Documents", "Archives")):
-                if self.music_only and group != ("Music",):
-                    break
-                formats = [ext for ext, route in ROUTES.items() if route in group]
+            # Freeze eligible membership and count the actual starting states once.
+            # Subsequent passes scan this small work list instead of the whole index.
+            self.status = f"{self.scope} · Counting eligible files…"
+            source.execute("""CREATE TEMP TABLE jobs(
+                bucket INTEGER,dir INTEGER,name TEXT,PRIMARY KEY(bucket,dir,name)) WITHOUT ROWID""")
+            groups = (("Music",), ("Books",), ("Pictures", "Video", "Documents", "Archives"))
+            formats = [e for e, route in ROUTES.items() if not self.music_only or route == "Music"]
+            sizes = Counter()
+            for row in rows(source, formats, self.selection is not None):
+                if self.stop.is_set():
+                    return
+                route = ROUTES[row.extension]
+                bucket = 0 if route == "Music" else 1 if route == "Books" else 2
+                source.execute("INSERT INTO jobs VALUES(?,?,?)", (bucket, row.directory, row.name))
+                old = db.execute("SELECT state FROM enriched WHERE path=? AND size=? AND modified=? AND version=?",
+                                 (lib.normalized(row.path), row.size, row.modified, VERSION)).fetchone()
+                self.coverage[old[0] if old else "Pending"] += 1
+                sizes[bucket] += 1
+                self.total += 1
+                if not self.total % 250:
+                    self.status = f"{self.scope} · Counting eligible files… {self.total:,}"
+            self.baseline = self.coverage.copy()
+            for bucket, group in enumerate(groups):
+                if not sizes[bucket]:
+                    continue
                 for lap in range(1, 4 if group == ("Music",) else 3):
                     self.group = group[0] if len(group) == 1 else "Other media"
                     self.lap = lap
+                    self.pass_progress = (0, sizes[bucket])
                     self.status = self.summary()
                     pending = []
-                    for row in rows(source, formats, self.selection is not None):
+                    jobs = source.execute("""SELECT d.path,f.name,f.dir,f.ext,f.cat,f.size,f.mtime,f.atime,f.system
+                        FROM jobs j CROSS JOIN files f ON f.dir=j.dir AND f.name=j.name
+                        JOIN dirs d ON d.id=f.dir WHERE j.bucket=?""", (bucket,))
+                    last = time.monotonic()
+                    for i, (folder, name, *rest) in enumerate(jobs, 1):
                         if self.stop.is_set():
                             return
+                        row = FileRow(os.path.join(folder, name), name, folder, *rest)
                         entry = self.process(row, db, source, warm)
                         if entry:
                             pending.append(entry)
-                        if len(pending) >= 32:
+                        self.pass_progress = (i, sizes[bucket])
+                        if len(pending) >= 32 or time.monotonic() - last > .25:
                             self.flush(db, pending)
+                            self.status = self.summary()
+                            last = time.monotonic()
                     self.flush(db, pending)
+            self.pass_progress = (self.total, self.total)
             self.status = self.summary(done=True)
 
     def summary(self, done=False):
         phase = ["", "1 · Embedded fields", "2 · Details and covers", "3 · Album art"][self.lap]
-        step = "Metadata" if done else f"{self.group} · {phase}"
-        return (f"{step}   {self.full:,} full · {self.partial:,} partial · "
-                f"{self.unavailable:,} unavailable · {self.cached:,} already full")
+        current, total = self.pass_progress
+        if done:
+            if not self.total:
+                return f"{self.scope} · No supported media in this selection."
+            step = f"{self.scope} finished · {self.total:,} files"
+        else:
+            step = f"{self.group} · Pass {phase} · {current:,}/{total:,}"
+        return step + " · " + self.counts()
+
+    def counts(self):
+        stats = self.coverage
+        before = self.baseline
+        change = f" (was {before['Partial']:,})" if before is not None else ""
+        return (f"Full {stats['Full']:,} · Partial {stats['Partial']:,}{change} · "
+                f"Unavailable {stats['Unavailable']:,} · Pending {stats['Pending']:,}")
 
     def flush(self, db, pending):
         if not pending or self.stop.is_set():
             return
         with db:
-            db.executemany("INSERT OR REPLACE INTO enriched VALUES(?,?,?,?,?,?,?,?,?,?)", pending)
+            db.executemany("INSERT OR REPLACE INTO enriched VALUES(?,?,?,?,?,?,?,?,?,?)",
+                           (entry for _, entry in pending))
+        for old, entry in pending:
+            self.coverage[old] -= 1
+            self.coverage[entry[6]] += 1
         self.saved += len(pending)
         pending.clear()
         self.status = self.summary()
@@ -324,7 +418,7 @@ class Enricher(threading.Thread):
                 self.unavailable += 1
             else:
                 self.partial += 1
-        return entry
+        return (previous[0] if previous else "Pending"), entry
 
     def album_cover(self, source, track, fields):
         # Respect scan filters. Never list the folder or open unindexed companions.

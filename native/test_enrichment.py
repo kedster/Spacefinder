@@ -78,10 +78,16 @@ class ScanAndTag(unittest.TestCase):
     def test_followup_rescan_adds_missing_art_and_preserves_owner_choices(self):
         self.track.write_bytes(song("Juno"))
         self.assertEqual(self.scan().partial, 1)
+        report, lines = enrichment.explain(lib.Selection(self.index, {}, "Music"), self.stop, self.fail)
+        self.assertIn("Partial 1", report)
+        self.assertIn("Cover · 1", "\n".join(lines))
         row, = self.tracks(completion="Partial")
         lib.edit(self.index, [row], "Keep", "favorite, ambient", self.stop, self.fail)
         (self.root/"cover.png").write_bytes(self.picture())
-        self.scan()
+        worker = self.scan()
+        self.assertEqual(worker.coverage["Partial"], 1)  # the image itself is missing fields
+        self.assertEqual(worker.coverage["Full"], 1)
+        self.assertEqual(worker.pass_progress, (2, 2))
         row, = self.tracks(tag="favorite", completion="Full")
         with lib.library(self.index) as db:
             meta = lib.enrichment(db, row)
@@ -148,6 +154,22 @@ class ScanAndTag(unittest.TestCase):
         self.assertNotIn("cover", enrichment.missing("Documents", {}, "", None))
         self.assertNotIn("file_count", enrichment.missing("Archives", {"file_count":0}, "", None))
 
+    def test_progress_shows_how_many_partial_tracks_became_full(self):
+        self.track.write_bytes(song("Juno"))
+        (self.root/"cover.png").write_bytes(self.picture())
+        scanner = Scanner(self.root, db_path=self.index, backend="crawl")
+        scanner.run()
+        with patch.object(enrichment.Enricher, "album_cover", return_value=False):
+            first = enrichment.Enricher(self.index, music_only=True)
+            first.run()
+        self.assertEqual(first.coverage["Partial"], 1)
+        retry = enrichment.Enricher(self.index, music_only=True)
+        retry.run()
+        self.assertIn("Partial 0 (was 1)", retry.status)
+        self.assertEqual(retry.pass_progress, (1, 1))
+        self.assertEqual(retry.coverage["Full"], 1)
+        self.assertEqual(sum(retry.coverage.values()), 1)
+
     def test_manual_enrichment_of_filtered_music_excludes_other_tracks(self):
         self.track.write_bytes(song("Chosen"))
         (self.root/"other.mp3").write_bytes(song("Not selected"))
@@ -193,6 +215,12 @@ class ScanAndTag(unittest.TestCase):
             self.assertIn("Sonic Test", pane.detail.get("1.0","end"))
             self.assertTrue(pane.artwork)
             self.assertEqual(app.enricher.full, 1)
+            self.assertIn("Full 1", pane.meta_status["text"])
+            self.assertEqual(float(pane.meta_bar["value"]), 1)
+            pane.explain_button.invoke()
+            wait()
+            self.assertIn("Full 1", pane.notice["text"])
+            pane.grab_current().destroy()
             with lib.library(self.index) as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM enriched").fetchone()[0], 1)
             pane.all_matches.set(True)

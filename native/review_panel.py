@@ -2,6 +2,7 @@
 from concurrent.futures import CancelledError
 import gc
 import queue
+import time
 from pathlib import Path
 import threading
 import tkinter as tk
@@ -33,7 +34,10 @@ def load(selection, offset, cancel, progress):
     rows, more = lib.get_page(selection, offset, cancel)
     with lib.library(selection.index) as db:
         metadata = {row.path: lib.enrichment(db, row) for row, _ in rows}
-    return rows, more, metadata
+    summary = None
+    if not offset and selection.route in ("Music", "Audio") and not cancel.is_set():
+        summary, _ = enrichment.explain(selection, cancel, progress)
+    return rows, more, metadata, summary
 
 
 def discover(events, cancel):
@@ -102,7 +106,7 @@ class ReviewPanel(tk.Toplevel):
         self.owner = owner
         self.index = str(Path(owner.db_path).absolute())
         self.title("SpaceFinder · AI Review")
-        self.geometry("1140x720")
+        self.geometry("1140x760")
         self.minsize(820, 600)
         self.transient(owner)
         self.idle = True
@@ -110,6 +114,8 @@ class ReviewPanel(tk.Toplevel):
         self.stop = self.stop_models = None
         self.rows = {}
         self.controls = []
+        self.metadata_job = None
+        self.last_worker = None
         self.all_matches = tk.BooleanVar(self)
         self.content = tk.BooleanVar(self)
         self.filters = []
@@ -119,7 +125,6 @@ class ReviewPanel(tk.Toplevel):
         top = self.line(body)
         ttk.Label(top, text="AI Review", font=("Segoe UI", 16, "bold")).pack(side="left")
         self.button(top, "Use full search", lambda: self.use_search(full=True))
-        self.enrich_button = self.button(top, "Enrich index", self.enrich)
         self.button(top, "Move history", self.history)
         self.button(top, "Retry index update", self.retry)
         self.scope = ttk.Label(body, wraplength=780)
@@ -135,6 +140,19 @@ class ReviewPanel(tk.Toplevel):
         self.tag_filter.bind("<Return>", lambda _: self.filter())
         self.button(bar, "Filter", self.filter)
         self.controls.append(self.tag_filter)
+
+        tools = self.line(body)
+        ttk.Label(tools, text="Metadata", font=("Segoe UI", 10, "bold")).pack(side="left")
+        self.enrich_button = self.button(tools, "Enrich index", self.enrich)
+        self.enrich_selection = self.button(tools, "Enrich selected", lambda: self.enrich(selected=True))
+        self.stop_metadata = ttk.Button(tools, text="Stop metadata", command=self.stop_enrich, state="disabled")
+        self.stop_metadata.pack(side="left", padx=3)
+        self.explain_button = self.button(tools, "Why incomplete?", self.explain)
+        self.meta_bar = ttk.Progressbar(tools, length=110)
+        self.meta_bar.pack(side="left", fill="x", expand=True, padx=5)
+        self.meta_status = ttk.Label(body, text="Metadata idle · Read local fields, artwork and tags.", wraplength=1040)
+        self.meta_status.pack(fill="x")
+        self.meta_status.bind("<Configure>", lambda e: self.meta_status.configure(wraplength=max(1, e.width-3)))
 
         setup = ttk.LabelFrame(body, text="What are you looking for?", padding=7)
         setup.pack(fill="x", pady=4)
@@ -173,7 +191,6 @@ class ReviewPanel(tk.Toplevel):
         check = ttk.Checkbutton(nav, text="Select all matches", variable=self.all_matches, command=self.selection)
         check.pack(side="left", padx=6)
         self.controls.append(check)
-        self.button(nav, "Enrich selected", lambda: self.enrich(selected=True))
         self.count = ttk.Label(nav)
         self.count.pack(side="left")
 
@@ -218,6 +235,7 @@ class ReviewPanel(tk.Toplevel):
         self.detail = readonly(info, 9)
         self.find_models()
         self.use_search(music=music)
+        self.monitor_metadata()
 
     @staticmethod
     def line(parent, side="top"):
@@ -316,7 +334,7 @@ class ReviewPanel(tk.Toplevel):
         for cancel in (self.stop, self.stop_models):
             if cancel:
                 cancel.set()
-        for job in (self.poll_id, self.models_id):
+        for job in (self.poll_id, self.models_id, self.metadata_job):
             if job:
                 self.after_cancel(job)
         super().destroy()
@@ -336,9 +354,49 @@ class ReviewPanel(tk.Toplevel):
                                    if music else label + "  ·  Use full search to include every page of the main search."))
         self.filter()
 
+    def monitor_metadata(self):
+        worker = getattr(self.owner.scanner, "enricher", None) or self.owner.enricher
+        active = bool(worker and worker.is_alive())
+        self.stop_metadata.configure(state="normal" if active and not worker.stop.is_set() else "disabled")
+        if self.idle:
+            for button in (self.enrich_button, self.enrich_selection):
+                button.configure(state="disabled" if active else "normal")
+        if worker and (active or self.last_worker is not worker):
+            self.last_worker = worker
+            done, total = worker.pass_progress
+            if active and not total:
+                if str(self.meta_bar["mode"]) != "indeterminate":
+                    self.meta_bar.configure(mode="indeterminate")
+                    self.meta_bar.start()
+            else:
+                self.meta_bar.stop()
+                self.meta_bar.configure(mode="determinate", maximum=max(total, 1), value=done)
+            elapsed = int(time.monotonic() - worker.started)
+            label = "Stopping metadata…" if active and worker.stop.is_set() else worker.status
+            self.meta_status.configure(text=f"{label} · {elapsed}s" if active else label)
+        self.metadata_job = self.after(180, self.monitor_metadata)
+
+    def stop_enrich(self):
+        worker = getattr(self.owner.scanner, "enricher", None) or self.owner.enricher
+        if worker and worker.is_alive():
+            worker.cancel()
+            self.meta_status.configure(text="Stopping metadata after the current file…")
+
+    def explain(self):
+        if not self.current():
+            return
+        def show(result):
+            summary, lines = result
+            self.notice.configure(text=summary)
+            if not self.stop.is_set():
+                list_window(self, "Why metadata is incomplete", summary,
+                            lambda i: lines[i:i+lib.PAGE+1], str)
+        self.job("Checking saved fields across all matching pages…", enrichment.explain,
+                 (self.scope_rows,), show)
+
     def enrich(self, selected=False):
         if self.owner.enricher and self.owner.enricher.is_alive():
-            self.notice.configure(text=self.owner.enricher.status + " · Stop metadata in the main window.")
+            self.notice.configure(text="Metadata is already running. See the progress bar above.")
             return
         if self.current():
             if selected:
@@ -379,7 +437,9 @@ class ReviewPanel(tk.Toplevel):
         write(self.detail, "Select a file to inspect its path, tags and individual model answers.")
 
         def render(result):
-            rows, self.more, self.metadata = result
+            rows, self.more, self.metadata, summary = result
+            if summary and not self.owner.enricher:
+                self.meta_status.configure(text=summary + " · Saved metadata")
             if not rows and self.offset and not self.stop.is_set():
                 self.page(0, message)
                 return
@@ -484,6 +544,14 @@ class ReviewPanel(tk.Toplevel):
                   self.scope_rows.decision == "All decisions" and not self.scope_rows.tag)
 
     def enrichment_finished(self, message):
+        worker = self.owner.enricher
+        if worker:
+            self.meta_bar.stop()
+            done, total = worker.pass_progress
+            self.meta_bar.configure(mode="determinate", maximum=max(1,total), value=done)
+            self.meta_status.configure(text=message)
+            if worker.partial or worker.unavailable:
+                message = "Some fields are still missing. Choose Why incomplete? for counts and reader messages."
         # A newly committed scan invalidates directory IDs and every previous selection.
         current = lib.stamp(self.owner.db)
         if self.base == current:
