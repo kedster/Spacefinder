@@ -12,12 +12,11 @@ from tkinter import ttk
 
 from context_catalog import APP_ID, pathkey
 from context_sources import digest, NOTE_EXT
+from query_receipts import EXCERPT, INPUT, LIMIT, SETTINGS, Receipt, Tests
 
 
 INVENTORY = {"Name", "Path", "Extension", "Size in bytes", "Modified time (ns since epoch)",
              "Extraction status"}
-LIMIT = 100
-EXCERPT = 600
 
 
 class Unavailable(ValueError):
@@ -93,6 +92,7 @@ class Hit:
     provenance: str
     sample: str
     fingerprint: str
+    comparison: str
 
 
 def excerpt(value, query):
@@ -108,8 +108,8 @@ def fingerprint(row, scope):
 
 def search(path, alias, query, cancel=None):
     query = query.strip()
-    if not query or len(query) > 256:
-        raise ValueError("Enter between 1 and 256 characters.")
+    if not query or len(query) > INPUT:
+        raise ValueError(f"Enter between 1 and {INPUT} characters.")
     with closing(reader(path)) as db:
         if cancel is not None:
             db.set_progress_handler(cancel.is_set, 1000)
@@ -133,7 +133,9 @@ def search(path, alias, query, cancel=None):
             text, before, after = excerpt(row["value"], query)
             sample = ("…" if before else "") + " ".join(text.split())
             hits.append(Hit(alias, row["file_id"], row["field"], describe(row),
-                            sample[:200]+("…" if after or len(sample)>200 else ""), fingerprint(row, scope)))
+                            sample[:200]+("…" if after or len(sample)>200 else ""), fingerprint(row, scope),
+                            digest([row["file_id"], row["field"], row["source"], row["kind"],
+                                    describe(row), row["value"]])))
         return hits, False
 
 
@@ -207,8 +209,8 @@ class EvidenceWindow(tk.Toplevel):
         self.watcher = self.job = self.stop = None
         self.hits = []
         self.title(f"Evidence · {alias}")
-        self.geometry("850x580")
-        self.minsize(540, 420)
+        self.geometry("880x710")
+        self.minsize(560, 560)
         self.transient(owner)
         panel = ttk.Frame(self, padding=12)
         panel.pack(fill="both", expand=True)
@@ -219,12 +221,38 @@ class EvidenceWindow(tk.Toplevel):
         line.pack(fill="x")
         self.submit = ttk.Button(line, text="Search", command=self.start)
         self.submit.pack(side="right", padx=(6, 0))
-        self.entry = ttk.Entry(line)
+        self.input = tk.StringVar(self)
+        self.entry = ttk.Entry(line, textvariable=self.input)
         self.entry.pack(side="left", fill="x", expand=True)
         self.entry.bind("<Return>", self.start)
         self.entry.focus_set()
         self.notice = ttk.Label(panel, text="Enter a word or phrase.", wraplength=500)
         self.notice.pack(fill="x", pady=6)
+        self.tests = []
+        self.receipt = self.replay = self.store = None
+        box = ttk.LabelFrame(panel, text="Saved tests · Local to this catalog", padding=6)
+        box.pack(fill="x", pady=(0, 6))
+        controls = ttk.Frame(box)
+        controls.pack(fill="x")
+        self.save_button = ttk.Button(controls, text="Save test", command=self.save_test, state="disabled")
+        self.save_button.pack(side="left", padx=(0, 6))
+        self.delete_button = ttk.Button(controls, text="Delete test", command=self.delete_test, state="disabled")
+        self.delete_button.pack(side="right")
+        self.rerun_button = ttk.Button(controls, text="Rerun", command=self.rerun, state="disabled")
+        self.rerun_button.pack(side="right", padx=6)
+        self.saved = ttk.Combobox(controls, state="readonly", width=18)
+        self.saved.pack(side="left", fill="x", expand=True)
+        self.saved.bind("<<ComboboxSelected>>", self.choose_test)
+        summary_row = ttk.Frame(box)
+        summary_row.pack(fill="x", pady=(4, 0))
+        self.summary = tk.Text(summary_row, height=6, state="disabled", wrap="word", font="TkDefaultFont",
+                               relief="flat", padx=4, pady=3, exportselection=False)
+        summary_scroll = ttk.Scrollbar(summary_row, command=self.summary.yview)
+        self.summary.configure(yscrollcommand=summary_scroll.set)
+        summary_scroll.pack(side="right", fill="y")
+        self.summary.pack(side="left", fill="x", expand=True)
+        self.input.trace_add("write", self.changed)
+        self.load_tests()
         panes = ttk.Panedwindow(panel, orient="vertical")
         panes.pack(fill="both", expand=True)
         top, bottom = ttk.Frame(panes), ttk.Frame(panes)
@@ -245,6 +273,95 @@ class EvidenceWindow(tk.Toplevel):
             widget.pack(fill="both", expand=True)
         self.display("Select a match to inspect the observation.")
 
+    def changed(self, *args):
+        can_save = self.receipt is not None and self.input.get() == self.original
+        self.save_button.configure(state="normal" if can_save else "disabled")
+
+    def test_summary(self, text):
+        self.summary.configure(state="normal")
+        self.summary.delete("1.0", "end")
+        self.summary.insert("1.0", text)
+        self.summary.configure(state="disabled")
+        self.summary.yview_moveto(0)
+
+    def scope(self, db):
+        strategy, config, stamp = current(db, self.alias)
+        location, = db.execute("SELECT location FROM context_sources WHERE id=?", (self.alias,)).fetchone()
+        return Tests(self.path, self.alias, strategy, config, location), stamp
+
+    def load_tests(self, select=None):
+        self.tests = []
+        try:
+            with closing(reader(self.path)) as db:
+                db.execute("BEGIN")
+                self.store, _ = self.scope(db)
+            self.tests = self.store.load()
+        except (ValueError, TypeError, OSError, sqlite3.Error):
+            self.test_summary("Saved tests unavailable. Check the catalog and source status.")
+            self.saved.set("")
+            self.saved.configure(values=())
+            self.rerun_button.state(["disabled"])
+            self.delete_button.state(["disabled"])
+            return
+        self.saved.configure(values=[f"{i+1}. {t.question}" for i, t in enumerate(self.tests)])
+        if self.tests:
+            self.saved.current(next((i for i, t in enumerate(self.tests) if t.key == select), 0))
+        else:
+            self.saved.set("")
+        self.show_test()
+
+    def show_test(self):
+        i = self.saved.current()
+        test = self.tests[i] if 0 <= i < len(self.tests) else None
+        settings = test.settings if test else SETTINGS
+        compatible = settings == SETTINGS
+        self.rerun_button.configure(state="normal" if test and compatible and not self.stop else "disabled")
+        self.delete_button.configure(state="normal" if test and not self.stop else "disabled")
+        if not compatible:
+            self.test_summary("This test uses different search settings. Run a new search to save a new test.")
+            return
+        info = (f"{self.alias} · Case-insensitive literal · Outer spaces ignored · Input {INPUT} characters\n"
+                f"Output up to {LIMIT} matches · {EXCERPT} characters per excerpt")
+        self.test_summary((f"Original question  “{test.question}”\n{info}\n{test.description()}" if test else
+                           info + "\nSave a completed search to keep its question and run summaries locally."))
+
+    def choose_test(self, event=None):
+        self.reset("Select Rerun to search the current source using the saved question.")
+        self.show_test()
+
+    def save_test(self):
+        if not self.receipt or not self.valid() or self.input.get() != self.original:
+            return
+        try:
+            key = self.store.save(self.original, self.receipt)
+        except (sqlite3.Error, ValueError, OSError):
+            self.notice.configure(text="Search finished, but the local receipt could not be saved.")
+            return
+        self.receipt = None
+        self.changed()
+        self.load_tests(key)
+
+    def delete_test(self):
+        i = self.saved.current()
+        if self.stop or not 0 <= i < len(self.tests):
+            return
+        try:
+            self.store.delete(self.tests[i].key)
+        except (sqlite3.Error, ValueError, OSError):
+            self.notice.configure(text="Could not delete this test.")
+            return
+        self.reset("Deleted the saved question and both receipts.")
+        self.input.set("")
+        self.load_tests()
+
+    def rerun(self):
+        i = self.saved.current()
+        if self.stop or not 0 <= i < len(self.tests) or self.tests[i].settings != SETTINGS:
+            return
+        test = self.tests[i]
+        self.input.set(test.question)
+        self.start(replay=test)
+
     def display(self, text):
         self.detail.configure(state="normal")
         self.detail.delete("1.0", "end")
@@ -263,6 +380,11 @@ class EvidenceWindow(tk.Toplevel):
             self.watcher.close()
             self.watcher = None
         self.hits = []
+        self.receipt = self.replay = None
+        self.entry.state(["!disabled"])
+        self.saved.state(["!disabled"])
+        self.changed()
+        self.show_test()
         self.results.delete(*self.results.get_children())
         self.display("")
         self.submit.configure(text="Search")
@@ -286,25 +408,38 @@ class EvidenceWindow(tk.Toplevel):
         self.reset("The catalog changed or is unavailable. Search again.")
         return False
 
-    def start(self, event=None):
+    def start(self, event=None, *, replay=None):
         if self.stop:
             self.reset("Search canceled.")
             return
         self.reset("")
-        self.query = self.entry.get().strip()
-        if not 1 <= len(self.query) <= 256:
-            self.notice.configure(text="Enter between 1 and 256 characters.")
+        self.original = self.entry.get()
+        self.query = self.original.strip()
+        if not self.query or len(self.original) > INPUT:
+            self.notice.configure(text=f"Enter between 1 and {INPUT} characters.")
             return
         try:
             self.watcher = reader(self.path)
             self.baseline = self.version()
-        except (OSError, sqlite3.Error, ValueError):
+            store, self.refresh = self.scope(self.watcher)
+            if self.store is None or store.scope != self.store.scope:
+                self.reset("Source settings changed. Reopen evidence search.")
+                return
+            if replay and replay not in store.load():
+                self.reset("Saved test changed. Select it again.")
+                self.load_tests()
+                return
+        except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
             self.reset("The catalog is unavailable.")
             return
         self.submit.configure(text="Cancel")
         self.notice.configure(text="Searching the selected source…")
         self.events = queue.Queue()
         self.stop = threading.Event()
+        self.replay = replay
+        self.entry.state(["disabled"])
+        self.saved.state(["disabled"])
+        self.show_test()
         threading.Thread(target=run_search, daemon=True,
                          args=(self.path, self.alias, self.query, self.stop, self.events)).start()
         self.job = self.after(40, self.poll)
@@ -321,20 +456,25 @@ class EvidenceWindow(tk.Toplevel):
                 return
             self.submit.configure(text="Search")
             self.stop = None
+            self.entry.state(["!disabled"])
+            self.saved.state(["!disabled"])
             if result is None:
                 self.reset("Evidence unavailable. Check the source and refresh it before searching again.")
                 return
             self.hits, more = result
+            self.receipt = Receipt.capture(self.refresh, self.hits, more)
+            self.changed()
+            self.show_test()
             for i, hit in enumerate(self.hits):
                 self.results.insert("", "end", iid=str(i), values=(hit.field, hit.sample, hit.provenance))
-            if not self.hits:
-                self.reset("No matching observations in this source.")
-                return
             summary = f"First {LIMIT} matches shown. Refine your search for more." if more else (
                 f"{len(self.hits)} matching observation(s). Select a row to inspect it.")
-            self.notice.configure(text=summary)
-            self.results.selection_set("0")
-            self.results.focus("0")
+            self.notice.configure(text=summary if self.hits else "No matching observations in this source.")
+            if self.replay:
+                self.save_test()
+            if self.hits:
+                self.results.selection_set("0")
+                self.results.focus("0")
         self.job = self.after(400, self.poll)
 
     def select(self, event=None):
