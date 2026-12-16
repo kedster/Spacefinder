@@ -434,6 +434,7 @@ class FinderWindow(tk.Toplevel):
         self.geometry("950x620")
         self.reveal, self.thumbs = reveal, thumbs
         self.cancel = threading.Event()
+        self._poll_id = None
         self.progress = {"text": "Starting...", "done": False}
         self.result, self.error = [], None
 
@@ -470,15 +471,25 @@ class FinderWindow(tk.Toplevel):
             self.progress["done"] = True
 
     def _close(self):
-        self.cancel.set()
         self.destroy()
 
+    def destroy(self):
+        self.cancel.set()
+        if self._poll_id is not None:
+            self.after_cancel(self._poll_id)
+            self._poll_id = None
+        # The worker can outlive the window. Finalize the Tcl variable here
+        # so a worker collecting the widget cycle never blocks waiting on Tk.
+        self.msg = None
+        super().destroy()
+
     def _poll(self):
+        self._poll_id = None
         if not self.winfo_exists():
             return
         self.msg.set(self.progress["text"])
         if not self.progress["done"]:
-            self.after(200, self._poll)
+            self._poll_id = self.after(200, self._poll)
         elif self.error:
             self.msg.set(f"Error: {self.error}")
         else:
