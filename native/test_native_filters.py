@@ -12,6 +12,10 @@ from spacefinder import App, Scanner
 
 class NativeTreeTests(unittest.TestCase):
     def setUp(self):
+        # Finalize earlier Tk widget cycles here, before thumbnail workers
+        # can collect them on a thread that doesn't own the interpreter.
+        import gc
+        gc.collect()
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         base = Path(self.temp.name)
@@ -34,6 +38,7 @@ class NativeTreeTests(unittest.TestCase):
         for pending in self.app.tk.splitlist(self.app.tk.call("after", "info")):
             self.app.after_cancel(pending)
         self.app.close()
+        self.app.thumbs.pool.shutdown(wait=True)
 
     def scan(self):
         scan = Scanner(str(self.root), db_path=self.index, backend="crawl", incremental=True)
