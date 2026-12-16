@@ -119,8 +119,8 @@ class App(DesktopTools, tk.Tk):
         self._type_scope = False
         self._category_totals = {}
         self.scanner = None
-        self.stack = []  # (dir_id, name) breadcrumb
         self._stale_source = ""
+        self.stack = []  # (dir_id, name) breadcrumb
         self.tiles = {}
         self.thumbs = features.Thumbs(self)
         self._paths = None
@@ -363,6 +363,10 @@ class App(DesktopTools, tk.Tk):
             self.arm_schedule()
             return
         self.scanner = scanner
+        self._scan_label = ("Live NTFS update" if journal_only else "Scheduled scan" if scheduled else
+                            "Folder refresh" if changed else "Rescan" if incremental and self.stack else "Full scan")
+        self._scan_scheduled = scheduled
+        self._scan_index = self._retained_index()
         self.scan_btn.state(["disabled"])
         self.pause_btn.configure(text="Pause", state="normal")
         self.cancel_btn.state(["!disabled"])
@@ -370,10 +374,6 @@ class App(DesktopTools, tk.Tk):
         before = os.path.abspath(self.db_path) + ".scheduled" if scheduled and has_index(self.db) else None
 
         def work():
-        self._scan_label = ("Live NTFS update" if journal_only else "Scheduled scan" if scheduled else
-                            "Folder refresh" if changed else "Rescan" if incremental and self.stack else "Full scan")
-        self._scan_scheduled = scheduled
-        self._scan_index = self._retained_index()
             if before:
                 try:
                     with closing(connect(self.db_path)) as db:
@@ -425,6 +425,7 @@ class App(DesktopTools, tk.Tk):
         self.pause_btn.configure(text="Pause", state="disabled")
         self.cancel_btn.state(["disabled"])
         if s.error:
+            label = "Live NTFS updates stopped" if s.journal_only else "Scan failed"
             if s.journal_only:
                 self.follow_journal.set(False)
             if s.skipped and self.stack:
@@ -433,7 +434,6 @@ class App(DesktopTools, tk.Tk):
             self.status.set(f"{label} • {self._scan_summary(s)} • {self._retained_index()}")
             if not self._scan_scheduled:
                 messagebox.showerror("Live NTFS updates" if s.journal_only else "Spacefinder", str(s.error), parent=self)
-            label = "Live NTFS updates stopped" if s.journal_only else "Scan failed"
         elif s.cancelled:
             label = "Live NTFS updates stopped" if s.journal_only else "Scan canceled"
             self.status.set(f"{label} • {self._scan_summary(s)} • {self._retained_index()}")
