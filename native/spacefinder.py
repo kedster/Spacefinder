@@ -120,6 +120,7 @@ class App(DesktopTools, tk.Tk):
         self._type_scope = False
         self._category_totals = {}
         self.scanner = None
+        self.enricher = self._enrich_timer = None
         self._stale_source = ""
         self.stack = []  # (dir_id, name) breadcrumb
         self.tiles = {}
@@ -159,6 +160,15 @@ class App(DesktopTools, tk.Tk):
         status_line = ttk.Label(self, textvariable=self.status, anchor="w")
         status_line.pack(fill="x", padx=8)
         status_line.bind("<Configure>", lambda event: status_line.configure(wraplength=max(1, event.width - 4)))
+
+        metadata = ttk.Frame(self)
+        metadata.pack(fill="x", padx=6, pady=2)
+        self.enrich_btn = ttk.Button(metadata, text="Enrich index", command=self.enrich_index)
+        self.enrich_btn.pack(side="left")
+        ttk.Button(metadata, text="Music…", command=lambda: self.open_media_review(music=True)).pack(
+            side="left", padx=4)
+        self.enrich_status = tk.StringVar(value="Scans automatically read media tags and covers. See AI Review for details.")
+        ttk.Label(metadata, textvariable=self.enrich_status).pack(side="left", padx=8)
 
         search = ttk.Frame(self)
         search.pack(fill="x", padx=6)
@@ -355,6 +365,42 @@ class App(DesktopTools, tk.Tk):
         self.reset_view(preserve_zoom=preserve_zoom)
         self.search()
 
+    def stop_enrichment(self):
+        if self.enricher:
+            self.enricher.cancel()
+        if self._enrich_timer:
+            self.after_cancel(self._enrich_timer)
+            self._enrich_timer = None
+
+    def enrich_index(self, *, music_only=False, selection=None):
+        if self.enricher and self.enricher.is_alive():
+            self.enricher.cancel()
+            self.enrich_status.set("Stopping metadata work…")
+            return
+        if not self.stack or not is_current(self.db):
+            self.enrich_status.set("Scan a folder first.")
+            return
+        if self.scanner or getattr(self, "_moving_media", False):
+            self.enrich_status.set("Wait for the current scan or move to finish.")
+            return
+        from enrichment import Enricher
+        self.enricher = Enricher(self.db_path, music_only=music_only, selection=selection)
+        self.enricher.start()
+        self._watch_enrichment()
+
+    def _watch_enrichment(self):
+        self._enrich_timer = None
+        worker = self.enricher
+        self.enrich_status.set(worker.status)
+        if worker.is_alive():
+            self.enrich_btn.configure(text="Stop metadata")
+            self._enrich_timer = self.after(300, self._watch_enrichment)
+        else:
+            self.enrich_btn.configure(text="Enrich index")
+            pane = getattr(self, "_media_review", None)
+            if pane and pane.winfo_exists() and pane.idle and pane.current() and not pane.grab_current():
+                pane.updated(worker.status)
+
     def start_scan(self, incremental=True, *, changed=(), config=None, scheduled=False, journal_only=False):
         if getattr(self, "_moving_media", False):
             self.status.set("Finish the current move before scanning.")
@@ -362,18 +408,23 @@ class App(DesktopTools, tk.Tk):
             return
         if self.scanner:
             return
+        if journal_only and self.enricher and self.enricher.is_alive():
+            self.arm_journal()
+            return
         try:
             targets = config["roots"] if config is not None else self.read_targets()
             filters = ScanFilter(**config["filters"]) if config is not None else self.scan_filters
             backend = config["backend"] if config is not None else self.backend.get()
             scanner = Scanner(targets, db_path=self.db_path, filters=filters, incremental=incremental,
-                              changed=changed, backend=backend, journal_only=journal_only)
+                              changed=changed, backend=backend, journal_only=journal_only, enrich="background")
         except ValueError as exc:
             if journal_only:
                 self.follow_journal.set(False)
             messagebox.showerror("Spacefinder", str(exc))
             self.arm_schedule()
             return
+        self.stop_enrichment()
+        self.enrich_btn.configure(text="Enrich index", state="disabled")
         self.scanner = scanner
         self._scan_label = ("Live NTFS update" if journal_only else "Scheduled scan" if scheduled else
                             "Folder refresh" if changed else "Rescan" if incremental and self.stack else "Full scan")
@@ -428,11 +479,14 @@ class App(DesktopTools, tk.Tk):
     def _poll(self, focus=None, before=None):
         s = self.scanner
         if not s.done:
+            if s.enricher and not s.journal_only:
+                self.enrich_status.set(s.enricher.status)
             if not s.journal_only or s.dirs or s.paused or s.cancel:
                 self._show_progress(s)
             self.after(200, self._poll, focus, before)
             return
         self.scanner = None
+        self.enrich_btn.state(["!disabled"])
         self.scan_btn.state(["!disabled"])
         self.pause_btn.configure(text="Pause", state="disabled")
         self.cancel_btn.state(["disabled"])
@@ -465,6 +519,11 @@ class App(DesktopTools, tk.Tk):
                                     + "\n".join(f"{path}  {error}" for path, error in s.warnings.items()))
             if before:
                 self.compare_with(before)
+        if s.enricher and not s.error and not s.cancelled and (s.dirs or not s.journal_only):
+            self.enricher = s.enricher
+            self._watch_enrichment()
+        elif not s.journal_only:
+            self.enrich_status.set("Metadata stopped. Previous results retained.")
         self.arm_schedule()
         self.arm_journal()
 
@@ -491,6 +550,9 @@ class App(DesktopTools, tk.Tk):
             self.status.set("A move is in progress. Use Stop in AI Review, then wait for the index update.")
             return
         self.cancel_scan()
+        self.stop_enrichment()
+        if self.scanner and self.scanner.enricher:
+            self.scanner.enricher.cancel()
         self.cancel_search()
         self.thumbs.close()
         self.db.close()
@@ -893,7 +955,7 @@ class App(DesktopTools, tk.Tk):
                               self.reveal, thumbs=self.thumbs)
 
     # ---- search ----
-    def open_media_review(self):
+    def open_media_review(self, *, music=False):
         if self.scanner:
             self.status.set("Wait for the scan to finish before opening AI Review.")
             return
@@ -902,13 +964,13 @@ class App(DesktopTools, tk.Tk):
             pane.deiconify()
             pane.lift()
             if pane.idle:
-                pane.use_search()
+                pane.use_search(music=music)
             return
         if not self.stack or not is_current(self.db):
             messagebox.showinfo("AI Review", "Complete an index scan before reviewing results.", parent=self)
             return
         from review_panel import ReviewPanel
-        self._media_review = ReviewPanel(self)
+        self._media_review = ReviewPanel(self, music=music)
 
     def _schedule_search(self, *_):
         self._extension = None
@@ -1109,9 +1171,9 @@ def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
     if args == ["--portable"]:
         App(os.path.join(portable_directory(), "spacefinder.db")).mainloop()
-    elif args == ["--ai-review"]:
+    elif args in (["--ai-review"], ["--music"]):
         app = App()
-        app.after(350, app.open_media_review)
+        app.after(350, lambda: app.open_media_review(music=args == ["--music"]))
         app.mainloop()
     elif args:
         return cli(args)

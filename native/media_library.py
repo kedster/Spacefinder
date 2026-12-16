@@ -15,7 +15,7 @@ from scan_core import CATEGORIES, index_artifacts, is_current
 
 APP_ID = 0x53464D52
 PAGE = 150
-ROUTES = ("All types", "Books & PDFs", *CATEGORIES, "Other")
+ROUTES = ("All types", "Music", "E-books", "Books & PDFs", *CATEGORIES, "Other")
 DECISIONS = ("Unreviewed", "Keep", "Skip")
 
 
@@ -69,19 +69,39 @@ def library(index):
                 PRAGMA application_id={APP_ID};
                 COMMIT;
             """)
+        db.execute("""CREATE TABLE IF NOT EXISTS enriched(
+            path TEXT PRIMARY KEY, size INTEGER, modified REAL, version INTEGER, route TEXT,
+            lap INTEGER, state TEXT, tags TEXT, fields TEXT, cover BLOB)""")
         yield db
 
 
-def details(db, row):
+def enrichment(db, row):
+    data = db.execute("""SELECT route,lap,state,tags,fields,cover FROM enriched
+        WHERE path=? AND size=? AND modified=?""", (normalized(row.path), row.size, row.modified)).fetchone()
+    if data:
+        return dict(route=data[0], lap=data[1], state=data[2], tags=data[3],
+                    fields=json.loads(data[4]), cover=data[5])
+
+
+def details(db, row, *, automatic=True):
     data = db.execute("""SELECT decision,tags,target,answers FROM review
         WHERE path=? AND size=? AND modified=?""", (normalized(row.path), row.size, row.modified)).fetchone()
-    if not data:
-        return "Unreviewed", "", "", []
-    return data[0], data[1], data[2] or "", json.loads(data[3] or "[]")
+    state, labels, goal, answers = data or ("Unreviewed", "", "", "")
+    if automatic:
+        generated = db.execute("""SELECT tags FROM enriched WHERE path=? AND size=? AND modified=?""",
+                               (normalized(row.path), row.size, row.modified)).fetchone()
+        if generated and generated[0]:
+            values = (labels + ", " + generated[0]).split(", ")
+            merged = {}
+            for value in values:
+                if value:
+                    merged.setdefault(value.casefold(), value)
+            labels = ", ".join(merged.values())
+    return state, labels, goal or "", json.loads(answers or "[]")
 
 
 def save(db, row, *, decision=None, tags=None, target=None, answers=None):
-    old, labels, goal, prior = details(db, row)
+    old, labels, goal, prior = details(db, row, automatic=False)
     if decision is not None and decision not in DECISIONS:
         raise ReviewError("Unknown decision.")
     db.execute("INSERT OR REPLACE INTO review VALUES(?,?,?,?,?,?,?)", (
@@ -110,6 +130,7 @@ class Selection:
     decision: str = "All decisions"
     tag: str = ""
     selected: tuple = ()
+    completion: str = "Any depth"
 
     def rows(self, db, cancel):
         """Selection without the main window's 1,000-row rendering limit."""
@@ -122,21 +143,35 @@ class Selection:
             source.execute("BEGIN")
             stamp(source)
             args = self.args.copy()
-            if self.route in (*CATEGORIES, "Other"):
-                if args.get("category", "All") not in ("All", self.route):
+            category = "Audio" if self.route == "Music" else self.route
+            if category in (*CATEGORIES, "Other"):
+                if args.get("category", "All") not in ("All", category):
                     return
-                args["category"] = self.route
+                args["category"] = category
             rows = self.selected or file_rows(source, **args)
             for row in rows:
                 if cancel.is_set():
                     return
                 if excluded(row.path) or normalized(row.path) in protected:
                     continue
-                if self.route == "Books & PDFs":
+                if self.route == "Music":
+                    if row.category != "Audio":
+                        continue
+                elif self.route == "E-books":
+                    if classify_filename(row.name).route != "ebook_candidate":
+                        info = enrichment(db, row) if row.extension == "pdf" else None
+                        if not info or info["fields"].get("kind") != "E-book":
+                            continue
+                elif self.route == "Books & PDFs":
                     if classify_filename(row.name).route not in {"ebook_candidate", "pdf_review", "shared_format_review"}:
                         continue
                 elif self.route not in ("All types", row.category):
                     continue
+                if self.completion != "Any depth":
+                    stage = db.execute("SELECT state FROM enriched WHERE path=? AND size=? AND modified=?",
+                                       (normalized(row.path), row.size, row.modified)).fetchone()
+                    if (stage[0] if stage else "Not processed") != self.completion:
+                        continue
                 if self.decision != "All decisions" or self.tag:
                     state, tags, _, _ = details(db, row)
                     if self.decision not in ("All decisions", state) or self.tag.casefold() not in tags.casefold():
@@ -279,7 +314,11 @@ def migrate(index, rows, plan, cancel, progress):
                 if phase == "moved":
                     dest = Path(item.destination)
                     replacement = row._replace(path=str(dest), folder=str(dest.parent), name=dest.name)
-                    save(db, replacement, decision=state, tags=tags, target=goal, answers=answers)
+                    manual = details(db, row, automatic=False)[1]
+                    save(db, replacement, decision=state, tags=manual, target=goal, answers=answers)
+                    db.execute("DELETE FROM enriched WHERE path=?", (normalized(dest),))
+                    db.execute("UPDATE enriched SET path=? WHERE path=? AND size=? AND modified=?",
+                               (normalized(dest), normalized(row.path), row.size, row.modified))
                     db.execute("DELETE FROM review WHERE path=?", (normalized(row.path),))
             if phase == "moved":
                 done += 1

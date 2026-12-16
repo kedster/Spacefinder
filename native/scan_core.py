@@ -204,13 +204,15 @@ class Scanner:
     """Scan into one transaction so readers see the last completed scan."""
 
     def __init__(self, root, *, db_path=None, filters=None, incremental=False, changed=(), backend="auto",
-                 journal_only=False):
+                 journal_only=False, enrich=False):
         self.roots = normalize_targets(root)
         self.root = self.roots[0] if len(self.roots) == 1 else "Scan targets"
         self.db_path = normpath(db_path or DB_PATH)
         self.filters = filters or ScanFilter()
         self.incremental = incremental or journal_only
         self.journal_only = journal_only
+        self.enrich = enrich
+        self.enricher = None
         self.changed = normalize_targets(changed) if changed else []
         self.backend = backend
         self.files = self.dirs = self.skipped = self.links = 0
@@ -254,12 +256,23 @@ class Scanner:
     def run(self):
         try:
             self.checkpoint()
+            if self.enrich:
+                from enrichment import Enricher
+                self.enricher = Enricher(self.db_path, self)
+                self.enricher.start()
             self._run()
         except ScanCancelled:
             self.cancelled = True
         except Exception as exc:
             self.error = exc
         finally:
+            if self.enricher:
+                if self.cancelled or self.error or (self.journal_only and not self.dirs):
+                    self.enricher.cancel()
+                else:
+                    self.enricher.ready.set()
+                if self.enrich != "background" and self.enricher.ident:
+                    self.enricher.join()
             self.done = True
 
     def _validate_root(self, path):
@@ -546,6 +559,8 @@ class Scanner:
                                         system = bool(attrs & 4)
                                         batch.append((did, entry.name, entry.name.lower(), ext, EXT_CAT.get(ext, "Other"),
                                                       data.st_size, data.st_mtime, data.st_atime, system))
+                                        if self.enricher:
+                                            self.enricher.offer(entry_path, batch[-1])
                                         identities.append((did, entry.name, file_identity(entry, data, info)))
                                         size += data.st_size
                                         count += 1

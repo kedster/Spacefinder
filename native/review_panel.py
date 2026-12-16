@@ -10,6 +10,7 @@ from tkinter import filedialog, messagebox, ttk
 from features import human
 import media_library as lib
 import media_models
+import enrichment
 
 
 def run_job(events, task, args, cancel, moving):
@@ -29,7 +30,10 @@ def run_job(events, task, args, cancel, moving):
 
 
 def load(selection, offset, cancel, progress):
-    return lib.get_page(selection, offset, cancel)
+    rows, more = lib.get_page(selection, offset, cancel)
+    with lib.library(selection.index) as db:
+        metadata = {row.path: lib.enrichment(db, row) for row, _ in rows}
+    return rows, more, metadata
 
 
 def discover(events, cancel):
@@ -92,7 +96,7 @@ def list_window(owner, title, summary, fetch, render):
 
 
 class ReviewPanel(tk.Toplevel):
-    def __init__(self, owner):
+    def __init__(self, owner, *, music=False):
         gc.collect()
         super().__init__(owner)
         self.owner = owner
@@ -115,6 +119,7 @@ class ReviewPanel(tk.Toplevel):
         top = self.line(body)
         ttk.Label(top, text="AI Review", font=("Segoe UI", 16, "bold")).pack(side="left")
         self.button(top, "Use full search", lambda: self.use_search(full=True))
+        self.enrich_button = self.button(top, "Enrich index", self.enrich)
         self.button(top, "Move history", self.history)
         self.button(top, "Retry index update", self.retry)
         self.scope = ttk.Label(body, wraplength=780)
@@ -122,6 +127,8 @@ class ReviewPanel(tk.Toplevel):
         bar = self.line(body)
         self.route = self.combo(bar, lib.ROUTES)
         self.choice = self.combo(bar, ("All decisions", *lib.DECISIONS))
+        self.depth = self.combo(bar, ("Any depth", "Full", "Partial", "Unavailable", "Not processed"))
+        self.depth.configure(width=14)
         ttk.Label(bar, text="Tag filter").pack(side="left")
         self.tag_filter = ttk.Entry(bar, width=15)
         self.tag_filter.pack(side="left", fill="x", expand=True, padx=5)
@@ -166,6 +173,7 @@ class ReviewPanel(tk.Toplevel):
         check = ttk.Checkbutton(nav, text="Select all matches", variable=self.all_matches, command=self.selection)
         check.pack(side="left", padx=6)
         self.controls.append(check)
+        self.button(nav, "Enrich selected", lambda: self.enrich(selected=True))
         self.count = ttk.Label(nav)
         self.count.pack(side="left")
 
@@ -184,17 +192,17 @@ class ReviewPanel(tk.Toplevel):
         self.controls.append(self.tags)
         self.button(tags, "Use suggestions", self.suggest)
         self.button(tags, "Set tags", lambda: self.edit(None))
-        ttk.Label(tags, text="Comma separated · stored locally").pack(side="left", padx=3)
+        ttk.Label(tags, text="Your tags · separate from extracted tags").pack(side="left", padx=3)
 
         panes = ttk.Panedwindow(body, orient="horizontal")
         panes.pack(fill="both", expand=True, pady=5)
         listing, info = ttk.Frame(panes), ttk.Frame(panes)
         panes.add(listing, weight=3)
         panes.add(info, weight=2)
-        self.tree = ttk.Treeview(listing, columns=("name", "type", "size", "decision", "tags"),
+        self.tree = ttk.Treeview(listing, columns=("name", "type", "size", "depth", "decision", "tags"),
                                  show="headings", height=8, selectmode="extended")
-        for key, title, width in zip(self.tree["columns"], ("File", "Type", "Size", "Decision", "Tags"),
-                                    (205, 78, 74, 90, 118)):
+        for key, title, width in zip(self.tree["columns"], ("File", "Type", "Size", "Metadata", "Decision", "Tags"),
+                                    (165, 73, 70, 95, 83, 120)):
             self.tree.heading(key, text=title)
             self.tree.column(key, minwidth=52, width=width)
         self.tree.bind("<<TreeviewSelect>>", self.selection)
@@ -209,7 +217,7 @@ class ReviewPanel(tk.Toplevel):
         horizontal.grid(row=1, column=0, sticky="ew")
         self.detail = readonly(info, 9)
         self.find_models()
-        self.use_search()
+        self.use_search(music=music)
 
     @staticmethod
     def line(parent, side="top"):
@@ -313,24 +321,44 @@ class ReviewPanel(tk.Toplevel):
                 self.after_cancel(job)
         super().destroy()
 
-    def use_search(self, full=False):
+    def use_search(self, full=False, music=False):
         self.base = lib.stamp(self.owner.db)
-        selected = () if full else self.owner.tree.selection()
+        selected = () if full or music else self.owner.tree.selection()
         self.initial = tuple(self.owner._result_rows[i] for i in selected if i in self.owner._result_rows)
-        self.args = self.owner.search_args()
-        self.route.current(0)
+        self.args = {} if music else self.owner.search_args()
+        self.route.set("Music" if music else "All types")
         self.choice.current(0)
+        self.depth.current(0)
         self.tag_filter.delete(0, "end")
         label = (f"{len(self.initial):,} selected main-window results" if self.initial else
                  "Current search and filters · " + (self.args.get("query") or "All matching files"))
-        self.scope.configure(text=label + "  ·  Use full search to include every page of the main search.")
+        self.scope.configure(text=("All indexed music · Filter by artist, album, song title, genre or year."
+                                   if music else label + "  ·  Use full search to include every page of the main search."))
         self.filter()
+
+    def enrich(self, selected=False):
+        if self.owner.enricher and self.owner.enricher.is_alive():
+            self.notice.configure(text=self.owner.enricher.status + " · Stop metadata in the main window.")
+            return
+        if self.current():
+            if selected:
+                spec = self.selection_spec()
+                if spec:
+                    self.owner.enrich_index(selection=spec)
+                    self.notice.configure(text="Reading selected files locally. Results will refresh when finished.")
+                return
+            music = self.route.get() == "Music"
+            self.owner.enrich_index(music_only=music)
+            self.notice.configure(text=("Reading all indexed music." if music else "Reading indexed media.") +
+                                  " Results will refresh when finished.")
 
     def filter(self):
         if not self.idle:
             return
+        self.enrich_button.configure(text="Enrich all music" if self.route.get() == "Music" else "Enrich index")
+        self.title("SpaceFinder · Music review" if self.route.get() == "Music" else "SpaceFinder · AI Review")
         self.scope_rows = lib.Selection(self.index, self.args, self.route.get(), self.choice.get(),
-                                        self.tag_filter.get().strip(), self.initial)
+                                        self.tag_filter.get().strip(), self.initial, self.depth.get())
         self.page(0)
 
     def current(self):
@@ -351,7 +379,7 @@ class ReviewPanel(tk.Toplevel):
         write(self.detail, "Select a file to inspect its path, tags and individual model answers.")
 
         def render(result):
-            rows, self.more = result
+            rows, self.more, self.metadata = result
             if not rows and self.offset and not self.stop.is_set():
                 self.page(0, message)
                 return
@@ -359,7 +387,10 @@ class ReviewPanel(tk.Toplevel):
                 state, tags, _, _ = data
                 key = str(i)
                 self.rows[key] = row, data
-                self.tree.insert("", "end", iid=key, values=(row.name, row.category, human(row.size), state, tags))
+                info = self.metadata.get(row.path)
+                depth = info["state"] if info else "Not processed"
+                self.tree.insert("", "end", iid=key,
+                                 values=(row.name, row.category, human(row.size), depth, state, tags))
                 if retain and row.path in retain:
                     self.tree.selection_add(key)
             self.all_matches.set(bool(rows and keep_all))
@@ -388,11 +419,41 @@ class ReviewPanel(tk.Toplevel):
         if not selected or selected[0] not in self.rows:
             return
         row, (state, tags, target, answers) = self.rows[selected[0]]
-        lines = [row.path, f"{state} · {tags or 'No tags'}", target or "No model review yet."]
+        lines = [row.path, f"{state} · {tags or 'No tags'}"]
+        info = self.metadata.get(row.path)
+        if info:
+            fields = info["fields"]
+            lacks = enrichment.missing(info["route"], fields, info["tags"], info["cover"])
+            lines.append(f"{info['route']} · {info['state']} · Pass {info['lap']}\n" +
+                         ("Missing " + ", ".join(lacks) if lacks else "All required fields present."))
+            lines.append("Extracted tags · " + (info["tags"] or "None"))
+            lines.extend(f"{key.replace('_', ' ').title()} · {value}" for key, value in fields.items()
+                         if key not in ("tags", "excerpt"))
+        elif row.extension in enrichment.ROUTES:
+            lines.append(f"Select {self.enrich_button['text']} to read embedded metadata.")
+        lines.append(target or "No model review yet.")
         for answer in answers:
             lines.append(f"{answer['model']}  ·  {answer['verdict']}\n{answer['reason']}\n"
                          f"Evidence · {answer['evidence']}\nTags · {', '.join(answer['tags']) or 'None'}")
         write(self.detail, "\n\n".join(lines))
+        self.artwork = None
+        if info and info["cover"]:
+            try:
+                from io import BytesIO
+                from PIL import Image, ImageTk
+                with Image.open(BytesIO(info["cover"]), formats=("PNG", "JPEG")) as image:
+                    if image.width * image.height > 1_000_000:
+                        return
+                    image.thumbnail((126, 126))
+                    self.artwork = ImageTk.PhotoImage(image, master=self)
+                self.detail.configure(state="normal")
+                self.detail.insert("1.0", "\n")
+                self.detail.image_create("1.0", image=self.artwork)
+                self.detail.yview_moveto(0)
+            except (ImportError, ValueError, OSError, tk.TclError):
+                pass
+            finally:
+                self.detail.configure(state="disabled")
 
     def selection_spec(self):
         if not self.idle or not self.current():
@@ -435,7 +496,7 @@ class ReviewPanel(tk.Toplevel):
                 return
         if self.all_matches.get() or decision is None:
             scope = "all matches across every page" if self.all_matches.get() else f"{len(spec):,} selected files"
-            change = f"Set {decision}" if decision else f"Replace tags with “{tags}”" if tags else "Clear tags"
+            change = f"Set {decision}" if decision else f"Replace your tags with “{tags}”" if tags else "Clear your tags"
             if not messagebox.askyesno("Update local metadata", f"{change} for {scope}?", parent=self):
                 return
         self.job("Saving review metadata…", lib.edit, (self.index, spec, decision, tags), self.updated)
@@ -488,6 +549,7 @@ class ReviewPanel(tk.Toplevel):
                                        "SpaceFinder will update the index afterward.", parent=dialog, default="no"):
                 return
             dialog.destroy()
+            self.owner.stop_enrichment()
             self.job("Moving kept files…", lib.migrate, (self.index, rows, plan), self.finished, moving=True)
 
         ttk.Button(footer, text=f"Move {count:,} files", command=approve,
@@ -505,7 +567,7 @@ class ReviewPanel(tk.Toplevel):
             self.initial = ()
             self.args = self.owner.search_args()
             self.scope_rows = lib.Selection(self.index, self.args, self.route.get(), self.choice.get(),
-                                            self.tag_filter.get().strip())
+                                            self.tag_filter.get().strip(), completion=self.depth.get())
             self.scope.configure(text="Updated main search after move · Use Move history for destination paths.")
             self.page(0, message)
         else:

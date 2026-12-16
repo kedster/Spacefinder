@@ -123,7 +123,7 @@ def run_scan(args, db_path, *, incremental=False):
                     backend = config["backend"]
     scanner = Scanner(targets, db_path=db_path, filters=filters,
                       incremental=incremental or args.incremental or bool(args.changed),
-                      changed=args.changed, backend=backend)
+                      changed=args.changed, backend=backend, enrich=True)
     scanner.run()
     if scanner.error:
         raise scanner.error
@@ -131,6 +131,7 @@ def run_scan(args, db_path, *, incremental=False):
         raise KeyboardInterrupt
     print_json({"files_scanned": scanner.files, "folders_scanned": scanner.dirs,
                 "skipped": scanner.skipped, "links": scanner.links,
+                "enrichment": scanner.enricher.status,
                 "backends": scanner.backends, "warnings": scanner.warnings})
 
 
