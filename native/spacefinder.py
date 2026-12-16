@@ -163,6 +163,7 @@ class App(DesktopTools, tk.Tk):
         search = ttk.Frame(self)
         search.pack(fill="x", padx=6)
         ttk.Button(search, text="Search", command=self.run_search).pack(side="left")
+        ttk.Button(search, text="AI Review…", command=self.open_media_review).pack(side="left", padx=3)
         self.q = tk.StringVar()
         self.q.trace_add("write", self._schedule_search)
         entry = ttk.Entry(search, textvariable=self.q, width=10)
@@ -355,6 +356,10 @@ class App(DesktopTools, tk.Tk):
         self.search()
 
     def start_scan(self, incremental=True, *, changed=(), config=None, scheduled=False, journal_only=False):
+        if getattr(self, "_moving_media", False):
+            self.status.set("Finish the current move before scanning.")
+            self.arm_schedule()
+            return
         if self.scanner:
             return
         try:
@@ -482,6 +487,9 @@ class App(DesktopTools, tk.Tk):
             self._show_progress(self.scanner)
 
     def close(self):
+        if getattr(self, "_moving_media", False):
+            self.status.set("A move is in progress. Use Stop in AI Review, then wait for the index update.")
+            return
         self.cancel_scan()
         self.cancel_search()
         self.thumbs.close()
@@ -885,6 +893,23 @@ class App(DesktopTools, tk.Tk):
                               self.reveal, thumbs=self.thumbs)
 
     # ---- search ----
+    def open_media_review(self):
+        if self.scanner:
+            self.status.set("Wait for the scan to finish before opening AI Review.")
+            return
+        pane = getattr(self, "_media_review", None)
+        if pane is not None and pane.winfo_exists():
+            pane.deiconify()
+            pane.lift()
+            if pane.idle:
+                pane.use_search()
+            return
+        if not self.stack or not is_current(self.db):
+            messagebox.showinfo("AI Review", "Complete an index scan before reviewing results.", parent=self)
+            return
+        from review_panel import ReviewPanel
+        self._media_review = ReviewPanel(self)
+
     def _schedule_search(self, *_):
         self._extension = None
         self.cancel_search()
@@ -1084,6 +1109,10 @@ def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
     if args == ["--portable"]:
         App(os.path.join(portable_directory(), "spacefinder.db")).mainloop()
+    elif args == ["--ai-review"]:
+        app = App()
+        app.after(350, app.open_media_review)
+        app.mainloop()
     elif args:
         return cli(args)
     else:

@@ -168,7 +168,8 @@ def index_artifacts(path):
     path = normpath(path)
     suffixes = ("", "-wal", "-shm", "-journal", ".previous", ".scheduled", ".watch.jsonl", ".settings.json")
     search_suffixes = tuple(SEARCH_STORE_SUFFIX + suffix for suffix in ("", "-journal", "-wal", "-shm"))
-    return tuple(path + suffix for suffix in suffixes + search_suffixes)
+    review_suffixes = tuple(".media.sqlite" + suffix for suffix in ("", "-journal", "-wal", "-shm"))
+    return tuple(path + suffix for suffix in suffixes + search_suffixes + review_suffixes)
 
 
 def contains(root, path):

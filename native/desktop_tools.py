@@ -152,6 +152,7 @@ class DesktopTools:
         menu.add_cascade(label="Reports", menu=reports)
 
         view = tk.Menu(menu, tearoff=False)
+        view.add_command(label="AI Review and move…", command=self.open_media_review)
         view.add_command(label="E-book review…", command=self.ebook_review)
         view.add_command(label="Open saved review…", command=self.open_saved_review)
         view.add_command(label="Results filters…", command=lambda: self.edit_filters("result_filters"))

@@ -1,0 +1,532 @@
+"""Interactive AI Review for a snapshot of the desktop search."""
+from concurrent.futures import CancelledError
+import gc
+import queue
+from pathlib import Path
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+from features import human
+import media_library as lib
+import media_models
+
+
+def run_job(events, task, args, cancel, moving):
+    """No Tk objects or main-thread database connections enter a worker."""
+    try:
+        result = task(*args, cancel, lambda text: events.put(("progress", text)))
+    except CancelledError:
+        events.put(("error", "Stopped. Completed suggestions are saved."))
+    except lib.ReviewError as exc:
+        events.put(("error", str(exc)))
+    except Exception:
+        events.put(("error", "Move interrupted. Check Move history and retry the index update."
+                    if moving else "Stopped." if cancel.is_set() else
+                    "Could not finish. Check the index, review database and local model service."))
+    else:
+        events.put(("done", result))
+
+
+def load(selection, offset, cancel, progress):
+    return lib.get_page(selection, offset, cancel)
+
+
+def discover(events, cancel):
+    try:
+        events.put(media_models.discover_models(cancel=cancel))
+    except Exception:
+        events.put([])
+
+
+def readonly(parent, height):
+    frame = ttk.Frame(parent)
+    frame.pack(fill="both", expand=True)
+    text = tk.Text(frame, width=28, height=height, state="disabled", wrap="word",
+                   font="TkDefaultFont", padx=8, pady=6, exportselection=False)
+    bar = ttk.Scrollbar(frame, command=text.yview)
+    bar.pack(side="right", fill="y")
+    text.configure(yscrollcommand=bar.set)
+    text.pack(fill="both", expand=True)
+    return text
+
+
+def write(widget, value):
+    widget.configure(state="normal")
+    widget.delete("1.0", "end")
+    widget.insert("1.0", value)
+    widget.configure(state="disabled")
+    widget.yview_moveto(0)
+
+
+def list_window(owner, title, summary, fetch, render):
+    dialog = tk.Toplevel(owner)
+    dialog.title(title)
+    dialog.transient(owner)
+    dialog.geometry("870x560")
+    dialog.minsize(540, 360)
+    frame = ttk.Frame(dialog, padding=12)
+    frame.pack(fill="both", expand=True)
+    heading = ttk.Label(frame, text=summary, justify="left", wraplength=790)
+    heading.pack(fill="x", pady=(0, 8))
+    footer = ttk.Frame(frame)
+    footer.pack(side="bottom", fill="x", pady=(8, 0))
+    text = readonly(frame, 12)
+    position = ttk.Label(footer)
+
+    def show(start):
+        rows = fetch(start)
+        write(text, "\n\n".join(render(r) for r in rows[:lib.PAGE]) or "No entries.")
+        position.configure(text=f"Page {start//lib.PAGE+1}")
+        back.configure(state="normal" if start else "disabled", command=lambda: show(start-lib.PAGE))
+        forward.configure(state="normal" if len(rows)>lib.PAGE else "disabled", command=lambda: show(start+lib.PAGE))
+
+    back = ttk.Button(footer, text="Previous")
+    forward = ttk.Button(footer, text="Next")
+    for item in (back, position, forward):
+        item.pack(side="left", padx=3)
+    ttk.Button(footer, text="Close", command=dialog.destroy).pack(side="right", padx=3)
+    show(0)
+    dialog.grab_set()
+    return dialog, footer
+
+
+class ReviewPanel(tk.Toplevel):
+    def __init__(self, owner):
+        gc.collect()
+        super().__init__(owner)
+        self.owner = owner
+        self.index = str(Path(owner.db_path).absolute())
+        self.title("SpaceFinder · AI Review")
+        self.geometry("1140x720")
+        self.minsize(820, 600)
+        self.transient(owner)
+        self.idle = True
+        self.poll_id = self.models_id = None
+        self.stop = self.stop_models = None
+        self.rows = {}
+        self.controls = []
+        self.all_matches = tk.BooleanVar(self)
+        self.content = tk.BooleanVar(self)
+        self.filters = []
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        body = ttk.Frame(self, padding=12)
+        body.pack(fill="both", expand=True)
+        top = self.line(body)
+        ttk.Label(top, text="AI Review", font=("Segoe UI", 16, "bold")).pack(side="left")
+        self.button(top, "Use full search", lambda: self.use_search(full=True))
+        self.button(top, "Move history", self.history)
+        self.button(top, "Retry index update", self.retry)
+        self.scope = ttk.Label(body, wraplength=780)
+        self.scope.pack(fill="x", pady=3)
+        bar = self.line(body)
+        self.route = self.combo(bar, lib.ROUTES)
+        self.choice = self.combo(bar, ("All decisions", *lib.DECISIONS))
+        ttk.Label(bar, text="Tag filter").pack(side="left")
+        self.tag_filter = ttk.Entry(bar, width=15)
+        self.tag_filter.pack(side="left", fill="x", expand=True, padx=5)
+        self.tag_filter.bind("<Return>", lambda _: self.filter())
+        self.button(bar, "Filter", self.filter)
+        self.controls.append(self.tag_filter)
+
+        setup = ttk.LabelFrame(body, text="What are you looking for?", padding=7)
+        setup.pack(fill="x", pady=4)
+        left = ttk.Frame(setup)
+        left.pack(side="left", fill="both", expand=True, padx=(0, 8))
+        self.goal = ttk.Entry(left, width=28)
+        self.goal.pack(fill="x")
+        ttk.Label(left, text="Describe the item. Each model gives a separate opinion.", wraplength=350).pack(anchor="w")
+        content = ttk.Checkbutton(left, text="Include content samples when supported", variable=self.content)
+        content.pack(anchor="w")
+        self.controls.extend([self.goal, content])
+        middle = ttk.Frame(setup)
+        middle.pack(side="left", fill="both", expand=True)
+        self.model_label = ttk.Label(middle, text="Local models · select one or more")
+        self.model_label.pack(anchor="w")
+        self.models = tk.Listbox(middle, selectmode="multiple", height=4, width=32,
+                                 exportselection=False, activestyle="dotbox")
+        scroll = ttk.Scrollbar(middle, command=self.models.yview)
+        scroll.pack(side="right", fill="y")
+        self.models.configure(yscrollcommand=scroll.set)
+        self.models.pack(fill="both", expand=True)
+        side = ttk.Frame(setup)
+        side.pack(side="right", padx=6)
+        self.refresh_models = ttk.Button(side, text="Reload models", command=self.find_models)
+        self.refresh_models.pack(fill="x")
+        self.compare = ttk.Button(side, text="Review selected", command=self.analyze)
+        self.compare.pack(fill="x", pady=4)
+        self.controls.append(self.compare)
+        self.stop_button = ttk.Button(side, text="Stop", command=self.cancel, state="disabled")
+        self.stop_button.pack(fill="x")
+
+        nav = self.line(body)
+        self.back = self.button(nav, "Previous", lambda: self.page(self.offset-lib.PAGE))
+        self.next = self.button(nav, "Next", lambda: self.page(self.offset+lib.PAGE))
+        self.button(nav, "Select page", self.select_page)
+        check = ttk.Checkbutton(nav, text="Select all matches", variable=self.all_matches, command=self.selection)
+        check.pack(side="left", padx=6)
+        self.controls.append(check)
+        self.count = ttk.Label(nav)
+        self.count.pack(side="left")
+
+        self.notice = ttk.Label(body, wraplength=786, justify="left")
+        self.notice.pack(side="bottom", fill="x", pady=(6, 0))
+        bottom = self.line(body, "bottom")
+        self.keep = self.button(bottom, "Keep", lambda: self.edit("Keep"))
+        self.button(bottom, "Skip", lambda: self.edit("Skip"))
+        self.button(bottom, "Reset decision", lambda: self.edit("Unreviewed"))
+        self.move = self.button(bottom, "Preview move…", self.preview)
+        ttk.Label(bottom, text="Only selected Keep files move. Skip never deletes.", wraplength=340).pack(side="left")
+        tags = self.line(body, "bottom")
+        ttk.Label(tags, text="SpaceFinder tags").pack(side="left")
+        self.tags = ttk.Entry(tags)
+        self.tags.pack(side="left", fill="x", expand=True, padx=5)
+        self.controls.append(self.tags)
+        self.button(tags, "Use suggestions", self.suggest)
+        self.button(tags, "Set tags", lambda: self.edit(None))
+        ttk.Label(tags, text="Comma separated · stored locally").pack(side="left", padx=3)
+
+        panes = ttk.Panedwindow(body, orient="horizontal")
+        panes.pack(fill="both", expand=True, pady=5)
+        listing, info = ttk.Frame(panes), ttk.Frame(panes)
+        panes.add(listing, weight=3)
+        panes.add(info, weight=2)
+        self.tree = ttk.Treeview(listing, columns=("name", "type", "size", "decision", "tags"),
+                                 show="headings", height=8, selectmode="extended")
+        for key, title, width in zip(self.tree["columns"], ("File", "Type", "Size", "Decision", "Tags"),
+                                    (205, 78, 74, 90, 118)):
+            self.tree.heading(key, text=title)
+            self.tree.column(key, minwidth=52, width=width)
+        self.tree.bind("<<TreeviewSelect>>", self.selection)
+        self.tree.bind("<Control-a>", self.select_page)
+        listing.rowconfigure(0, weight=1)
+        listing.columnconfigure(0, weight=1)
+        vertical = ttk.Scrollbar(listing, command=self.tree.yview)
+        horizontal = ttk.Scrollbar(listing, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal.grid(row=1, column=0, sticky="ew")
+        self.detail = readonly(info, 9)
+        self.find_models()
+        self.use_search()
+
+    @staticmethod
+    def line(parent, side="top"):
+        frame = ttk.Frame(parent)
+        frame.pack(side=side, fill="x", pady=3)
+        return frame
+
+    def button(self, frame, text, command):
+        button = ttk.Button(frame, text=text, command=command)
+        button.pack(side="left", padx=3)
+        self.controls.append(button)
+        return button
+
+    def combo(self, bar, values):
+        box = ttk.Combobox(bar, state="readonly", values=values, width=17)
+        box.current(0)
+        box.pack(side="left", padx=(0, 6))
+        box.bind("<<ComboboxSelected>>", lambda _: self.filter())
+        self.controls.append(box)
+        return box
+
+    def find_models(self):
+        self.refresh_models.state(["disabled"])
+        self.model_label.configure(text="Finding local Ollama models…")
+        self.stop_models = threading.Event()
+        self.found = queue.Queue()
+        threading.Thread(target=discover, args=(self.found, self.stop_models), daemon=True).start()
+        self.models_id = self.after(80, self.receive_models)
+
+    def receive_models(self):
+        self.models_id = None
+        try:
+            models = self.found.get_nowait()
+        except queue.Empty:
+            self.models_id = self.after(100, self.receive_models)
+            return
+        self.models.delete(0, "end")
+        for model in models:
+            self.models.insert("end", model)
+        if models:
+            self.models.selection_set(models.index("mistral:latest") if "mistral:latest" in models else 0)
+        self.model_label.configure(text=f"{len(models)} local models · click to toggle" if models
+                                   else "No local models · check Ollama")
+        self.refresh_models.state(["!disabled"])
+
+    def job(self, title, task, args, callback, *, moving=False):
+        if not self.idle:
+            return
+        self.idle = False
+        self.owner._moving_media = moving
+        self.notice.configure(text=title)
+        self.stop = threading.Event()
+        self.stop_button.state(["!disabled"])
+        for control in self.controls:
+            control.state(["disabled"])
+        self.events = queue.Queue()
+        self.callback = callback
+        threading.Thread(target=run_job, args=(self.events, task, args, self.stop, moving),
+                         daemon=not moving).start()
+        self.poll_id = self.after(50, self.poll)
+
+    def poll(self):
+        self.poll_id = None
+        while True:
+            try:
+                kind, data = self.events.get_nowait()
+            except queue.Empty:
+                self.poll_id = self.after(60, self.poll)
+                return
+            if kind == "progress":
+                self.notice.configure(text=data)
+                continue
+            self.idle = True
+            self.owner._moving_media = False
+            self.stop_button.state(["disabled"])
+            for control in self.controls:
+                control.state(["!disabled"])
+            self.nav()
+            if kind == "error":
+                self.notice.configure(text=data)
+            else:
+                self.callback(data)
+            return
+
+    def cancel(self):
+        self.stop.set()
+        self.notice.configure(text="Stopping after the current operation…")
+
+    def close(self):
+        if self.owner._moving_media:
+            self.cancel()
+            return
+        self.destroy()
+
+    def destroy(self):
+        for cancel in (self.stop, self.stop_models):
+            if cancel:
+                cancel.set()
+        for job in (self.poll_id, self.models_id):
+            if job:
+                self.after_cancel(job)
+        super().destroy()
+
+    def use_search(self, full=False):
+        self.base = lib.stamp(self.owner.db)
+        selected = () if full else self.owner.tree.selection()
+        self.initial = tuple(self.owner._result_rows[i] for i in selected if i in self.owner._result_rows)
+        self.args = self.owner.search_args()
+        self.route.current(0)
+        self.choice.current(0)
+        self.tag_filter.delete(0, "end")
+        label = (f"{len(self.initial):,} selected main-window results" if self.initial else
+                 "Current search and filters · " + (self.args.get("query") or "All matching files"))
+        self.scope.configure(text=label + "  ·  Use full search to include every page of the main search.")
+        self.filter()
+
+    def filter(self):
+        if not self.idle:
+            return
+        self.scope_rows = lib.Selection(self.index, self.args, self.route.get(), self.choice.get(),
+                                        self.tag_filter.get().strip(), self.initial)
+        self.page(0)
+
+    def current(self):
+        if self.owner.scanner or self.base != lib.stamp(self.owner.db):
+            self.notice.configure(text="Index busy or changed. Wait for the scan, then use full search.")
+            return False
+        if self.tag_filter.get().strip() != self.scope_rows.tag:
+            self.notice.configure(text="Apply your tag filter before continuing.")
+            return False
+        return True
+
+    def page(self, offset, message="", retain=None, keep_all=False):
+        self.offset = max(0, offset)
+        self.more = False
+        self.rows = {}
+        self.tree.delete(*self.tree.get_children())
+        self.all_matches.set(False)
+        write(self.detail, "Select a file to inspect its path, tags and individual model answers.")
+
+        def render(result):
+            rows, self.more = result
+            if not rows and self.offset and not self.stop.is_set():
+                self.page(0, message)
+                return
+            for i, (row, data) in enumerate(rows):
+                state, tags, _, _ = data
+                key = str(i)
+                self.rows[key] = row, data
+                self.tree.insert("", "end", iid=key, values=(row.name, row.category, human(row.size), state, tags))
+                if retain and row.path in retain:
+                    self.tree.selection_add(key)
+            self.all_matches.set(bool(rows and keep_all))
+            self.selection()
+            self.nav()
+            self.notice.configure(text="Stopped." if self.stop.is_set() else message or
+                                  ("Select files to review, or choose Select all matches for every page."
+                                   if rows else "No matches. Change the filters or reload the main search."))
+
+        self.job("Reading the search index…", load, (self.scope_rows, self.offset), render)
+
+    def nav(self):
+        self.back.configure(state="normal" if self.offset else "disabled")
+        self.next.configure(state="normal" if self.more else "disabled")
+
+    def select_page(self, event=None):
+        if self.idle:
+            self.all_matches.set(False)
+            self.tree.selection_set(self.tree.get_children())
+        return "break"
+
+    def selection(self, event=None):
+        selected = self.tree.selection()
+        label = "Every page selected" if self.all_matches.get() else f"{len(selected):,} selected"
+        self.count.configure(text=f"Page {self.offset//lib.PAGE+1} · {label}")
+        if not selected or selected[0] not in self.rows:
+            return
+        row, (state, tags, target, answers) = self.rows[selected[0]]
+        lines = [row.path, f"{state} · {tags or 'No tags'}", target or "No model review yet."]
+        for answer in answers:
+            lines.append(f"{answer['model']}  ·  {answer['verdict']}\n{answer['reason']}\n"
+                         f"Evidence · {answer['evidence']}\nTags · {', '.join(answer['tags']) or 'None'}")
+        write(self.detail, "\n\n".join(lines))
+
+    def selection_spec(self):
+        if not self.idle or not self.current():
+            return
+        if self.all_matches.get() and self.rows:
+            return self.scope_rows
+        rows = tuple(self.rows[k][0] for k in self.tree.selection())
+        if not rows:
+            self.notice.configure(text="Select files or choose Select all matches first.")
+        return rows
+
+    def suggest(self):
+        selected = self.tree.selection()
+        if len(selected) != 1 or self.all_matches.get():
+            self.notice.configure(text="Select one file to copy its suggested tags.")
+            return
+        answers = self.rows[selected[0]][1][-1]
+        tags = list(dict.fromkeys(t for a in answers for t in a["tags"]))
+        if not tags:
+            self.notice.configure(text="No suggested tags on this file.")
+            return
+        self.tags.delete(0, "end")
+        self.tags.insert(0, ", ".join(tags))
+
+    def updated(self, message):
+        selected = {self.rows[k][0].path for k in self.tree.selection()}
+        self.page(self.offset, message, selected, self.all_matches.get() and
+                  self.scope_rows.decision == "All decisions" and not self.scope_rows.tag)
+
+    def edit(self, decision):
+        spec = self.selection_spec()
+        if not spec:
+            return
+        tags = None
+        if decision is None:
+            try:
+                tags = lib.parse_tags(self.tags.get())
+            except lib.ReviewError as exc:
+                self.notice.configure(text=str(exc))
+                return
+        if self.all_matches.get() or decision is None:
+            scope = "all matches across every page" if self.all_matches.get() else f"{len(spec):,} selected files"
+            change = f"Set {decision}" if decision else f"Replace tags with “{tags}”" if tags else "Clear tags"
+            if not messagebox.askyesno("Update local metadata", f"{change} for {scope}?", parent=self):
+                return
+        self.job("Saving review metadata…", lib.edit, (self.index, spec, decision, tags), self.updated)
+
+    def analyze(self):
+        spec = self.selection_spec()
+        if not spec:
+            return
+        target = self.goal.get().strip()
+        models = [self.models.get(i) for i in self.models.curselection()]
+        if not models or not target or len(target)>1000 or "/" in target or "\\" in target:
+            self.notice.configure(text="Choose local models and describe your target in 1–1,000 characters without paths.")
+            return
+        evidence = "names and metadata" + (" plus supported text, media or image samples" if self.content.get() else "")
+        scope = "all matching files across every page" if self.all_matches.get() else f"{len(spec):,} selected files"
+        if messagebox.askyesno("Review with local Ollama",
+                               f"Send {evidence} for {scope} to {len(models)} local model(s)?\n\n"
+                               "This replaces prior suggestions. You decide what to keep and move.", parent=self):
+            self.job("Reviewing…", lib.analyze, (self.index, spec, target, models, self.content.get()), self.updated)
+
+    def preview(self):
+        spec = self.selection_spec()
+        if not spec:
+            return
+        folder = filedialog.askdirectory(parent=self, title="Destination for kept files", mustexist=True)
+        if folder:
+            self.job("Checking destination and files…", lib.prepare, (self.index, spec, folder),
+                     lambda result: self.show_plan(folder, result))
+
+    def show_plan(self, folder, result):
+        rows, plan, ignored = result
+        if self.stop.is_set():
+            self.notice.configure(text="Preview canceled. No files moved.")
+            return
+        count = sum(not item.reason for item in plan)
+        size = sum(item.size for item in plan if not item.reason)
+        summary = (f"Move {count:,} files · {human(size)} · {len(plan)-count:,} blocked · {ignored:,} not marked Keep\n"
+                   f"Destination · {folder}\nOne folder. No overwrites. Cross-drive copies are verified before removal. "
+                   "Destinations outside scan targets stay outside the search index.")
+        self.notice.configure(text="Review the plan before moving any files.")
+        dialog, footer = list_window(self, "Preview move", summary, lambda i: plan[i:i+lib.PAGE+1],
+                                     lambda r: f"{r.reason or r.method} · {human(r.size)}\n{r.source}\n→ {r.destination}")
+
+        def approve():
+            if not self.current():
+                dialog.destroy()
+                return
+            if not messagebox.askyesno("Confirm move", f"Move {count:,} files to {folder}?\n\n"
+                                       "This removes the original files from their current folders. "
+                                       "SpaceFinder will update the index afterward.", parent=dialog, default="no"):
+                return
+            dialog.destroy()
+            self.job("Moving kept files…", lib.migrate, (self.index, rows, plan), self.finished, moving=True)
+
+        ttk.Button(footer, text=f"Move {count:,} files", command=approve,
+                   state="normal" if count else "disabled").pack(side="right")
+
+    def finished(self, result):
+        results, receipt = result
+        moved = sum(r.status == "moved" for r in results)
+        message = f"{moved:,} moved · {len(results)-moved:,} not moved. "
+        if receipt and receipt["state"] == "ready":
+            message += (f"Index updated · {receipt['indexed']:,} added · {receipt['outside']:,} outside targets · "
+                        f"{receipt['excluded']:,} filtered out.")
+            self.owner.load_index(restore_settings=False, operation="Move complete")
+            self.base = lib.stamp(self.owner.db)
+            self.initial = ()
+            self.args = self.owner.search_args()
+            self.scope_rows = lib.Selection(self.index, self.args, self.route.get(), self.choice.get(),
+                                            self.tag_filter.get().strip())
+            self.scope.configure(text="Updated main search after move · Use Move history for destination paths.")
+            self.page(0, message)
+        else:
+            if receipt or moved:
+                message += "Index update incomplete. Check Move history, retry or rescan."
+                self.owner.status.set(message)
+            self.notice.configure(text=message)
+        if results:
+            list_window(self, "Move results", message, lambda i: results[i:i+lib.PAGE+1],
+                        lambda r: f"{r.status} · {r.reason or r.item.method}\n{r.item.source}\n→ {r.item.destination}")
+
+    def history(self):
+        list_window(self, "Move history", "Local move log. Check both paths for interrupted or copied entries. "
+                    "Retry only updates the index for confirmed moves.",
+                    lambda i: lib.history(self.index, i),
+                    lambda r: f"{r[0]} · {r[3] or 'No tags'}\n{r[1]}\n→ {r[2]}" +
+                    (f"\nTemporary copy · {r[4]}" if r[4] and r[0]=='planned' else ""))
+
+    def retry(self):
+        if not self.owner.scanner:
+            index = self.index
+            self.job("Checking confirmed moves…", lambda cancel, progress: lib.repair(index), (),
+                     lambda r: self.finished(([], r)) if r else self.notice.configure(text="No pending index updates."),
+                     moving=True)

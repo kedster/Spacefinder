@@ -1,0 +1,295 @@
+"""Local media review metadata, selection and durable migration receipts."""
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, replace
+import json
+import os
+from pathlib import Path
+import sqlite3
+import time
+import uuid
+
+from extension_registry import classify_filename
+from reports import FileRow, file_rows
+from scan_core import CATEGORIES, index_artifacts, is_current
+
+
+APP_ID = 0x53464D52
+PAGE = 150
+ROUTES = ("All types", "Books & PDFs", *CATEGORIES, "Other")
+DECISIONS = ("Unreviewed", "Keep", "Skip")
+
+
+class ReviewError(ValueError):
+    pass
+
+
+def normalized(path):
+    return os.path.normcase(os.path.normpath(os.fspath(path)))
+
+
+def excluded(path):
+    return str(path).replace("/", "\\").upper().removeprefix("\\\\?\\").startswith("H:")
+
+
+def parse_tags(text):
+    values = {}
+    for value in text.split(","):
+        value = value.strip()
+        if value:
+            if not value.isprintable() or len(value) > 80:
+                raise ReviewError("Each tag needs 1–80 printable characters.")
+            values.setdefault(value.casefold(), value)
+    if len(values) > 32:
+        raise ReviewError("Use up to 32 tags per file.")
+    return ", ".join(values.values())
+
+
+def library_path(index):
+    return Path(str(index) + ".media.sqlite")
+
+
+@contextmanager
+def library(index):
+    path = library_path(index).absolute()
+    if (excluded(path) or path.is_symlink() or path.resolve() != path
+            or (path.exists() and path.stat().st_nlink != 1)):
+        raise ReviewError("The review store must be a regular, private database beside the index.")
+    with closing(sqlite3.connect(path, timeout=3)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA secure_delete=ON")
+        if db.execute("PRAGMA application_id").fetchone()[0] != APP_ID:
+            if db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone():
+                raise ReviewError("The review store belongs to another application.")
+            db.executescript(f"""
+                BEGIN IMMEDIATE;
+                CREATE TABLE review(path TEXT PRIMARY KEY, size INTEGER, modified REAL,
+                    decision TEXT NOT NULL, tags TEXT NOT NULL, target TEXT, answers TEXT);
+                CREATE TABLE journal(batch TEXT, source TEXT, destination TEXT, original TEXT,
+                    phase TEXT, updated REAL, temporary TEXT, tags TEXT, PRIMARY KEY(batch,source));
+                PRAGMA application_id={APP_ID};
+                COMMIT;
+            """)
+        yield db
+
+
+def details(db, row):
+    data = db.execute("""SELECT decision,tags,target,answers FROM review
+        WHERE path=? AND size=? AND modified=?""", (normalized(row.path), row.size, row.modified)).fetchone()
+    if not data:
+        return "Unreviewed", "", "", []
+    return data[0], data[1], data[2] or "", json.loads(data[3] or "[]")
+
+
+def save(db, row, *, decision=None, tags=None, target=None, answers=None):
+    old, labels, goal, prior = details(db, row)
+    if decision is not None and decision not in DECISIONS:
+        raise ReviewError("Unknown decision.")
+    db.execute("INSERT OR REPLACE INTO review VALUES(?,?,?,?,?,?,?)", (
+        normalized(row.path), row.size, row.modified, decision or old,
+        labels if tags is None else parse_tags(tags), target if target is not None else goal,
+        json.dumps(prior if answers is None else answers, ensure_ascii=False)))
+
+
+def stamp(db):
+    if not is_current(db):
+        raise ReviewError("Rescan this older index before reviewing files.")
+    marker = db.execute("SELECT scanned FROM meta").fetchone()
+    if not marker:
+        raise ReviewError("Complete a scan before opening AI Review.")
+    extra = None
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='inventory_receipt'").fetchone():
+        extra = db.execute("SELECT generation,revision FROM inventory_receipt").fetchone()
+    return marker[0], tuple(extra) if extra else None, db.execute("PRAGMA data_version").fetchone()[0]
+
+
+@dataclass(frozen=True)
+class Selection:
+    index: str
+    args: dict
+    route: str = "All types"
+    decision: str = "All decisions"
+    tag: str = ""
+    selected: tuple = ()
+
+    def rows(self, db, cancel):
+        """Selection without the main window's 1,000-row rendering limit."""
+        path = Path(self.index).absolute()
+        protected = {normalized(p) for p in index_artifacts(path)}
+        with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True)) as source:
+            source.execute("PRAGMA trusted_schema=OFF")
+            source.execute("PRAGMA query_only=ON")
+            source.set_progress_handler(cancel.is_set, 1000)
+            source.execute("BEGIN")
+            stamp(source)
+            args = self.args.copy()
+            if self.route in (*CATEGORIES, "Other"):
+                if args.get("category", "All") not in ("All", self.route):
+                    return
+                args["category"] = self.route
+            rows = self.selected or file_rows(source, **args)
+            for row in rows:
+                if cancel.is_set():
+                    return
+                if excluded(row.path) or normalized(row.path) in protected:
+                    continue
+                if self.route == "Books & PDFs":
+                    if classify_filename(row.name).route not in {"ebook_candidate", "pdf_review", "shared_format_review"}:
+                        continue
+                elif self.route not in ("All types", row.category):
+                    continue
+                if self.decision != "All decisions" or self.tag:
+                    state, tags, _, _ = details(db, row)
+                    if self.decision not in ("All decisions", state) or self.tag.casefold() not in tags.casefold():
+                        continue
+                yield row
+
+
+def get_page(selection, offset, cancel):
+    rows = []
+    with library(selection.index) as db:
+        for i, row in enumerate(selection.rows(db, cancel)):
+            if i < offset:
+                continue
+            if len(rows) == PAGE:
+                return rows, True
+            rows.append((row, details(db, row)))
+    return rows, False
+
+
+def chosen(selection, db, cancel):
+    if isinstance(selection, Selection):
+        yield from selection.rows(db, cancel)
+    else:
+        for row in selection:
+            if cancel.is_set():
+                return
+            yield row
+
+
+def edit(index, selection, decision, tags, cancel, progress):
+    count = 0
+    with library(index) as db, db:
+        for row in chosen(selection, db, cancel):
+            save(db, row, decision=decision, tags=tags)
+            count += 1
+            if count % 500 == 0:
+                progress(f"Updating {count:,} files…")
+        if cancel.is_set():
+            db.rollback()
+            return "Canceled. No changes saved."
+    return f"Updated {count:,} files in SpaceFinder."
+
+
+def analyze(index, selection, target, models, content, cancel, progress):
+    from media_models import review_file
+    count = 0
+    with library(index) as db:
+        for row in chosen(selection, db, cancel):
+            progress(f"Reviewing file {count+1:,} with {len(models)} model(s)…")
+            answers = review_file(row, target, models, include_content=content, cancel=cancel,
+                                  excluded=index_artifacts(index))
+            if cancel.is_set():
+                break
+            with db:
+                save(db, row, target=target, answers=answers)
+            count += 1
+    return f"Reviewed {count:,} files. Choose Keep or Skip after comparing the suggestions."
+
+
+def app_component(path):
+    root = Path(__file__).absolute().parent
+    if root.suffix.casefold() == ".pyz":
+        if Path(path) == root:
+            return True
+        root = root.parent
+        if root.name.casefold() == "dist":
+            root = root.parent
+        if not (root / "spacefinder.py").is_file():
+            return False
+    return root != root.parent and root in Path(path).parents
+
+
+def prepare(index, selection, folder, cancel, progress):
+    from media_move import plan_moves
+    rows = []
+    ignored = 0
+    with library(index) as db:
+        for row in chosen(selection, db, cancel):
+            if details(db, row)[0] == "Keep":
+                rows.append(row)
+            else:
+                ignored += 1
+            if (len(rows)+ignored) % 500 == 0:
+                progress(f"Checking decisions · {len(rows):,} marked Keep…")
+    if cancel.is_set():
+        return (), (), 0
+    if not rows:
+        raise ReviewError("Mark the files you want to move Keep, then select them.")
+    plan = plan_moves(rows, folder, cancel=cancel)
+    return rows, tuple(replace(item, reason="SpaceFinder application folder.")
+                       if app_component(item.source) or app_component(item.destination) else item
+                       for item in plan), ignored
+
+
+def pending(db):
+    return db.execute("""SELECT batch,source,destination,original,phase FROM journal
+                         WHERE phase IN ('planned','copied','moved') ORDER BY updated""").fetchall()
+
+
+def history(index, offset):
+    with library(index) as db:
+        return db.execute("""SELECT phase,source,destination,tags,temporary FROM journal
+                             ORDER BY updated DESC LIMIT ? OFFSET ?""", (PAGE+1, offset)).fetchall()
+
+
+def repair(index):
+    """Only replay confirmed moves. Never infer or retry a filesystem action."""
+    from media_reindex import reindex_moves
+    with library(index) as db:
+        rows = pending(db)
+        moved = [(FileRow(*json.loads(raw)), new) for _, _, new, raw, phase in rows if phase == "moved"]
+        if not moved:
+            return None
+        result = reindex_moves(index, moved)
+        if result["state"] == "ready":
+            with db:
+                db.executemany("UPDATE journal SET phase='indexed' WHERE batch=? AND source=? AND phase='moved'",
+                               [(batch, src) for batch, src, _, _, phase in rows if phase == "moved"])
+        return result
+
+
+def migrate(index, rows, plan, cancel, progress):
+    from media_move import execute_moves
+    by_path = {normalized(r.path): r for r in rows}
+    batch = uuid.uuid4().hex
+    total = sum(not item.reason for item in plan)
+    done = 0
+    with library(index) as db:
+        def record(item, phase):
+            nonlocal done
+            row = by_path[normalized(item.source)]
+            state, tags, goal, answers = details(db, row)
+            if phase == "planned" and (state != "Keep" or row.system or app_component(row.path)
+                                       or app_component(item.destination)):
+                raise ReviewError("Decision changed. Preview again.")
+            with db:
+                db.execute("INSERT OR REPLACE INTO journal VALUES(?,?,?,?,?,?,?,?)",
+                           (batch, row.path, str(item.destination), json.dumps(list(row)), phase,
+                            time.time(), item.temporary, tags))
+                if phase == "moved":
+                    dest = Path(item.destination)
+                    replacement = row._replace(path=str(dest), folder=str(dest.parent), name=dest.name)
+                    save(db, replacement, decision=state, tags=tags, target=goal, answers=answers)
+                    db.execute("DELETE FROM review WHERE path=?", (normalized(row.path),))
+            if phase == "moved":
+                done += 1
+                progress(f"Moved {done:,} of {total:,} · Stop finishes the current file.")
+
+        results = execute_moves(plan, record=record, cancel=cancel)
+        with db:
+            for result in results:
+                if result.status in ("skipped", "failed"):
+                    db.execute("UPDATE journal SET phase=? WHERE batch=? AND source=? AND phase='planned'",
+                               (result.status, batch, str(result.item.source)))
+    progress("Updating the affected folders and index totals…")
+    return results, repair(index)
