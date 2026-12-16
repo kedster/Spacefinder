@@ -1,5 +1,6 @@
 """SQLite scan index shared by the desktop app and the command line."""
 import fnmatch
+import hashlib
 import json
 import os
 import sqlite3
@@ -61,6 +62,23 @@ def connect(path=None):
 
 def is_current(db):
     return db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+
+
+def file_identity(entry, data, parent):
+    """Private continuity key, independent of directory spelling or file name."""
+    inode = getattr(data, "st_ino", None) or entry.reference
+    if not inode and hasattr(entry, "entry"):
+        try:
+            inode = entry.entry.inode()
+        except OSError:
+            return None
+    birth = getattr(data, "st_birthtime_ns", None)
+    if birth is None and os.name == "nt":
+        birth = getattr(data, "st_ctime_ns", None)
+    if not inode:
+        return None
+    volume = getattr(data, "st_dev", None) or getattr(parent, "st_dev", None)
+    return hashlib.blake2b(f"{volume}:{inode}:{birth}".encode(), digest_size=16).digest()
 
 
 def has_journal_checkpoints(db):
@@ -277,6 +295,12 @@ class Scanner:
                 db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             else:
                 self.backends = json.loads(previous[1])
+            db.execute("""CREATE TABLE IF NOT EXISTS inventory_keys(
+                dir INTEGER, name TEXT, identity BLOB, PRIMARY KEY(dir,name)) WITHOUT ROWID""")
+            db.execute("""CREATE TABLE IF NOT EXISTS inventory_receipt(
+                source BLOB, generation INTEGER, revision BLOB, scanned REAL)""")
+            if fresh_build:
+                db.execute("DELETE FROM inventory_keys")
             db.execute("""CREATE TABLE IF NOT EXISTS ntfs_checkpoints(
                           volume TEXT PRIMARY KEY, identity TEXT NOT NULL, last_usn INTEGER NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS ntfs_folders(
@@ -357,6 +381,7 @@ class Scanner:
                         db.execute(statement)
             else:
                 stale = "seen<>? AND id IN (SELECT id FROM rescan_scope)"
+                db.execute(f"DELETE FROM inventory_keys WHERE dir IN (SELECT id FROM dirs WHERE {stale})", (generation,))
                 db.execute(f"DELETE FROM files WHERE dir IN (SELECT id FROM dirs WHERE {stale})", (generation,))
                 db.execute(f"DELETE FROM ntfs_folders WHERE directory IN (SELECT id FROM dirs WHERE {stale})",
                            (generation,))
@@ -369,6 +394,10 @@ class Scanner:
             current = db.execute("SELECT COALESCE(SUM(skipped),0), COALESCE(SUM(links),0) FROM dirs").fetchone()
             db.execute("DELETE FROM meta")
             db.execute("INSERT INTO meta VALUES(?,?)", (self.root, time.time()))
+            if db.execute("SELECT 1 FROM inventory_receipt").fetchone():
+                db.execute("UPDATE inventory_receipt SET generation=generation+1, revision=randomblob(16), scanned=(SELECT scanned FROM meta)")
+            else:
+                db.execute("INSERT INTO inventory_receipt SELECT randomblob(16),1,randomblob(16),scanned FROM meta")
             db.execute("DELETE FROM scan_info")
             db.execute("INSERT INTO scan_info VALUES(?,?,?,?)", (config, *current, json.dumps(self.backends)))
             self.checkpoint()
@@ -464,8 +493,10 @@ class Scanner:
                     db.execute("INSERT OR REPLACE INTO ntfs_folders VALUES(?,?,?)", (did, base, file_ref))
                 if not fresh_build:
                     db.execute("DELETE FROM seen_files")
+                    db.execute("DELETE FROM inventory_keys WHERE dir=?", (did,))
                 size = count = skipped = links = observed = 0
                 batch = []
+                identities = []
                 try:
                     if info is None:
                         skipped += 1
@@ -498,10 +529,13 @@ class Scanner:
                                         system = bool(attrs & 4)
                                         batch.append((did, entry.name, entry.name.lower(), ext, EXT_CAT.get(ext, "Other"),
                                                       data.st_size, data.st_mtime, data.st_atime, system))
+                                        identities.append((did, entry.name, file_identity(entry, data, info)))
                                         size += data.st_size
                                         count += 1
                                         if len(batch) == 512:
                                             db.executemany(insert_batch, batch)
+                                            db.executemany("INSERT INTO inventory_keys VALUES(?,?,?)", identities)
+                                            identities.clear()
                                             batch.clear()
                             except OSError:
                                 skipped += 1
@@ -509,6 +543,7 @@ class Scanner:
                     skipped += 1
                 if batch:
                     db.executemany(insert_batch, batch)
+                    db.executemany("INSERT INTO inventory_keys VALUES(?,?,?)", identities)
                 if not fresh_build:
                     db.execute("""INSERT INTO files SELECT * FROM seen_files WHERE 1
                                   ON CONFLICT(dir,name) DO UPDATE SET size=excluded.size, mtime=excluded.mtime,
