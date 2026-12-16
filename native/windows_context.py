@@ -102,7 +102,12 @@ def observation(channel, row, observed):
         key = [channel, pid, item.get("started"), observed]
     else:
         level = number(row["level"])
-        provider = label(row["provider"])
+        # Event source identifiers can have slash-separated namespaces. Keep
+        # the segments, while still excluding rooted paths and URI schemes.
+        provider = row["provider"]
+        if (not isinstance(provider, str) or len(provider) > 256
+                or any(s in (".", "..") or not label(s) for s in provider.split("/"))):
+            raise ValueError("invalid provider")
         item.update(kind="alert" if level in (1, 2, 3) else "event", name=provider, provider=provider,
                     event_time=instant(row["event_time"]), event_id=number(row["event_id"]),
                     record_id=number(row["record_id"]),

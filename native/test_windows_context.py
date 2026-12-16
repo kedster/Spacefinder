@@ -32,6 +32,14 @@ class WindowsContextTests(unittest.TestCase):
         item = win.observation("Processes", row, win.vp.utc(self.now))
         self.assertEqual(item["started"], "2026-12-15T23:57:02.012Z")
 
+    def test_provider_namespace_and_path_exclusions(self):
+        for name in ("Example/Runtime", "Example"):
+            item = win.observation("System", dict(self.event, provider=name), win.vp.utc(self.now))
+            self.assertEqual(item["provider"], name)
+        for name in ("//server/folder", "C:/path", "file:///doc", "../folder", "/absolute"):
+            with self.assertRaises(ValueError):
+                win.observation("System", dict(self.event, provider=name), win.vp.utc(self.now))
+
     def test_rollover_recovery_and_pid_reuse(self):
         path = self.home / "observations.db"
         with closing(sqlite3.connect(path)) as db, db:
