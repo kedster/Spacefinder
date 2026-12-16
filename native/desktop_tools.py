@@ -5,6 +5,7 @@ import queue
 import sqlite3
 import sys
 import threading
+import time
 import tkinter as tk
 from collections import Counter
 from contextlib import closing
@@ -17,6 +18,27 @@ from reports import (FILE_REPORTS, REPORTS, _junk, changes, destination, display
                      folder_rows, has_index, read_snapshot, save_snapshot, scan_details, search_regex, volumes)
 from scan_core import ScanFilter, connect, contains, has_journal_checkpoints, is_current, normalize_targets
 from windows_disk import WINDOWS, available_drives, elevate, is_admin, recycle, shell_action
+
+
+def vortex_status(home, receiver):
+    """Compare the producer receipt with Vortex's verified graph head."""
+    try:
+        if any((receiver / name).exists() for name in ("REVOKED", "spacefinder.REVOKED")):
+            return "Connection withdrawn"
+        status = json.loads((home / "status.json").read_bytes())
+        head = json.loads((receiver / "spacefinder.head.json").read_bytes())
+        if head["state"] != "ready":
+            return "Waiting for Vortex to verify the inventory"
+        if head["until"] <= time.time() * 1000:
+            return "The last verified graph has expired"
+        proof = head["receipt"]
+        if (proof["snapshot_id"] != status["snapshotId"] or head["count"] != status["eligible"]
+                or proof["applied_revision"] != proof["observed_revision"]):
+            return "Waiting for Vortex to apply the new inventory"
+        return (f"Connected · {head['count']:,} installed file names\n"
+                f"Graph verified at {proof['applied_at']}")
+    except (OSError, ValueError, KeyError, TypeError):
+        return "No verified RDF receipt available"
 
 
 class DesktopTools:
@@ -44,6 +66,10 @@ class DesktopTools:
         sources = tk.Menu(menu, tearoff=False)
         sources.add_command(label="Manage sources…", command=self.manage_sources)
         sources.add_command(label="Export and replay…", command=lambda: self.manage_sources(export=True))
+        if WINDOWS and os.getenv("LOCALAPPDATA"):
+            folder = Path(os.environ["LOCALAPPDATA"]) / "SpaceFinder" / "Vortex"
+            if (folder / "connection.json").is_file():
+                sources.add_command(label="RDF connection…", command=lambda: self.vortex_connection(folder))
         menu.add_cascade(label="Sources", menu=sources)
 
         searches = tk.Menu(menu, tearoff=False)
@@ -115,6 +141,44 @@ class DesktopTools:
             if review:
                 self._book_window = review[0]
         self.background(prepare, opened)
+
+    def vortex_connection(self, home):
+        try:
+            receiver = Path(json.loads((home / "connection.json").read_bytes())["receiver"])
+            if not receiver.is_absolute() or not (receiver / "manifest.json").is_file():
+                raise ValueError()
+        except (OSError, TypeError, KeyError, ValueError):
+            messagebox.showerror("RDF connection", "Local Vortex registration unavailable.", parent=self)
+            return
+        window = tk.Toplevel(self)
+        window.title("SpaceFinder · RDF connection")
+        panel = ttk.Frame(window, padding=18)
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text="Private Vortex graph", font=("Segoe UI", 14, "bold")).pack(anchor="w")
+        status = ttk.Label(panel, justify="left")
+        status.pack(anchor="w", pady=12)
+        ttk.Label(panel, text="SpaceFinder installation only · Names refresh every 3 minutes.\n"
+                              "Your personal search index stays separate.").pack(anchor="w")
+        line = ttk.Frame(panel)
+        line.pack(fill="x", pady=(16, 0))
+
+        def update():
+            status.configure(text=vortex_status(home, receiver))
+            window.after(5000, update)
+
+        def launch():
+            try:
+                (receiver / "OPEN").touch(exist_ok=False)
+            except FileExistsError:
+                pass
+            except OSError:
+                messagebox.showerror("Vortex", "Could not request the private window.", parent=window)
+                return
+            window.destroy()
+
+        ttk.Button(line, text="Open private Vortex", command=launch).pack(side="left")
+        ttk.Button(line, text="Close", command=window.destroy).pack(side="right")
+        update()
 
     def manage_sources(self, *, export=False):
         # The checkout and installed scripts have a context directory. The
