@@ -8,7 +8,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 MODULES = ("spacefinder", "features", "scan_core", "windows_disk", "reports", "commands",
-           "desktop_tools", "scheduling", "searches", "file_operations")
+           "desktop_tools", "scheduling", "searches", "file_operations", "ebook_review",
+           "ebook_classify", "review_analysis", "pdf_page_metadata", "extension_registry")
 CONTEXT_MODULES = ("context_catalog", "context_cli", "context_sources", "context_sources_gui",
                    "context_documents", "context_document_engine", "context_media",
                    "context_office", "context_video_frames")

@@ -70,12 +70,48 @@ class DesktopTools:
         menu.add_cascade(label="Reports", menu=reports)
 
         view = tk.Menu(menu, tearoff=False)
+        view.add_command(label="E-book review…", command=self.ebook_review)
+        view.add_command(label="Open saved review…", command=self.open_saved_review)
         view.add_command(label="Results filters…", command=lambda: self.edit_filters("result_filters"))
         view.add_command(label="File type breakdown", command=lambda: self.show_breakdown("extension"))
         view.add_command(label="Folder breakdown", command=lambda: self.show_breakdown("folder"))
         view.add_command(label="Folder columns…", command=self.choose_columns)
         view.add_checkbutton(label="Dark mode", variable=self.dark, command=self.apply_theme)
         menu.add_cascade(label="View", menu=view)
+
+    def open_saved_review(self):
+        from ebook_review import show_review
+        show_review(self)
+
+    def ebook_review(self):
+        from ebook_review import show_review
+        from review_analysis import current_review
+        window = getattr(self, "_book_window", None)
+        if window is not None and window.winfo_exists():
+            window.lift()
+            return
+        if not has_index(self.db) or not is_current(self.db):
+            messagebox.showinfo("E-book review", "Complete a scan first or use View → Open saved review…", parent=self)
+            return
+        if getattr(self, "_opening_books", False):
+            return
+        self._opening_books = True
+        self.status.set("Preparing e-book review from the current index…")
+        def prepare(db):
+            try:
+                return current_review(self.db_path)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                return exc
+        def opened(result):
+            self._opening_books = False
+            self.status.set(self._retained_index() if hasattr(self, "_retained_index") else "Index ready")
+            if isinstance(result, Exception):
+                messagebox.showerror("E-book review", str(result), parent=self)
+                return
+            review = show_review(self, result, automatic=False)
+            if review:
+                self._book_window = review[0]
+        self.background(prepare, opened)
 
     def manage_sources(self):
         # The checkout and installed scripts have a context directory. The

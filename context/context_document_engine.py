@@ -263,8 +263,40 @@ def main(out,root,indexes,limit=0):
  atomic(out/'unmapped-review.json',j([dict(format=k[0],field=k[1],**v) for k,v in sorted(unknown.items())]))
  atomic(out/'status.json',j(receipt('complete')))
  print(j(receipt('complete')))
+def ebook_evidence(p):
+ # A bounded view of the same PDF metadata, native text and OCR used by the document pipeline.
+ meta=pdf(p,[],meta_only=True)
+ samples=[]
+ modes=set()
+ with fitz.open(str(p)) as doc:
+  if not len(doc): raise ValueError('PDF has no readable pages')
+  for i in sorted({0,min(1,len(doc)-1),len(doc)//2}):
+   pg=doc[i]
+   try: text=pg.get_text('text',sort=True)
+   except Exception: text=''
+   mode='native'
+   if len(text.strip())<40 and pg.rect.width*pg.rect.height<=2_500_000:
+    try:
+     ocr=pg.get_textpage_ocr(language='eng',dpi=140,full=True,tessdata=TESS).extractText()
+     if len(ocr.strip())>len(text.strip()): text,mode=ocr,'ocr'
+    except Exception: pass
+   if text.strip():
+    samples.append(dict(page=i+1,text=text.strip()[:1500],source=mode))
+    modes.add(mode)
+ if sum(len(x['text']) for x in samples)<40:
+  raise ValueError('No usable text after local extraction and OCR')
+ fields={}
+ for item in meta['metadata']:
+  key=item['key'].casefold()
+  if key in {'title','author','subject','keywords','language'}:
+   fields.setdefault(key,str(item['value'])[:200])
+ return dict(page_count=meta['pages'],metadata=fields,samples=samples,extraction='+'.join(sorted(modes)))
+
 if __name__=='__main__':
- if sys.argv[1]=='--worker':
+ if sys.argv[1]=='--ebook-evidence':
+  try: print(json.dumps(ebook_evidence(pathlib.Path(json.load(sys.stdin))),ensure_ascii=True))
+  except Exception as e: print(json.dumps({'error':str(e) if type(e) is ValueError else 'Local PDF extraction failed: '+type(e).__name__}))
+ elif sys.argv[1]=='--worker':
   rd=json.load(sys.stdin)
   try: print(json.dumps(one(rd)))
   except Exception as e: print(json.dumps({k:v for k,v in rd.items() if k!='root'}|{'status':'failed','reason':type(e).__name__+((': '+str(e)) if type(e) is ValueError else '')}))

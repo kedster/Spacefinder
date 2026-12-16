@@ -191,6 +191,7 @@ class App(DesktopTools, tk.Tk):
         for label, command in (("Reset view", self.reset_view), ("Find duplicates", self.find_dupes),
                                ("Similar images", self.find_similar)):
             groups.append(ttk.Button(opts, text=label, command=command))
+        groups.append(ttk.Button(opts, text="E-book Review", command=self.ebook_review))
         opts.bind("<Configure>", lambda e: self._wrap_filters(groups, e.width))
         type_filters = self.type_filters = ttk.Frame(self)
         type_filters.pack(fill="x", padx=6, pady=2)
