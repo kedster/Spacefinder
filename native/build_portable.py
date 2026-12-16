@@ -46,6 +46,7 @@ def main():
             staging = Path(temp)
             for module in MODULES:
                 shutil.copyfile(root / (module + ".py"), staging / (module + ".py"))
+            shutil.copyfile(root / "office_metadata.py", staging / "office_metadata.py")
             for module in modules:
                 shutil.copyfile(context / (module + ".py"), staging / (module + ".py"))
             (staging / "__main__.py").write_text("from spacefinder import main\nraise SystemExit(main())\n",

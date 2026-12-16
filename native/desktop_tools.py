@@ -65,6 +65,8 @@ class DesktopTools:
         for name in REPORTS:
             reports.add_command(label=name, command=lambda kind=name: self.open_report(kind))
         reports.add_separator()
+        from office_metadata import open_metadata
+        reports.add_command(label="Document metadata…", command=lambda: open_metadata(self))
         reports.add_command(label="Export files…", command=self.export_files)
         reports.add_command(label="Save snapshot…", command=self.save_index_snapshot)
         reports.add_command(label="Compare with snapshot…", command=self.compare_snapshot)
