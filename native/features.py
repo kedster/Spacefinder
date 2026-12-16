@@ -12,9 +12,19 @@ import threading
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
+from pathlib import Path
 from tkinter import ttk
 
 from windows_disk import io_path
+
+# Keep optional binary wheels outside the archive and the system Python.
+# Resolve beside the loaded app, never relative to a selected scan folder.
+_app_dir = Path(getattr(__loader__, "archive", __file__)).resolve().parent
+_readers = _app_dir / ".spacefinder-runtime" / "readers"
+if _readers.is_dir():
+    sys.path.insert(0, str(_readers))
+    if (_readers / "tessdata" / "eng.traineddata").is_file():
+        os.environ.setdefault("SPACEFINDER_TESSDATA", str(_readers / "tessdata"))
 
 try:
     from PIL import Image

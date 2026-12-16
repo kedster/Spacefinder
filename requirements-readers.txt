@@ -1,0 +1,4 @@
+# Optional image and document readers for the SpaceFinder desktop.
+Pillow==12.3.0
+PyMuPDF==1.28.2
+pypdf==7.4.0
