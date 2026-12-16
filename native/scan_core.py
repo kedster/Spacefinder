@@ -215,6 +215,8 @@ class Scanner:
         self.files = self.dirs = self.skipped = self.links = 0
         self.backends = {}
         self.warnings = {}
+        self._root_ids = {}
+        self.unavailable_root = None
         self.cancel = self.done = self.cancelled = False
         self.error = None
         self._gate = threading.Event()
@@ -261,9 +263,19 @@ class Scanner:
 
     def _validate_root(self, path):
         self.checkpoint()
-        info = os.lstat(io_path(path))
-        if not stat.S_ISDIR(info.st_mode) or skip_link(info):
-            raise ValueError(f"Scan target must be a directory without a junction or symlink: {path}")
+        try:
+            info = os.lstat(io_path(path))
+            if not stat.S_ISDIR(info.st_mode) or skip_link(info):
+                if path not in self._root_ids:
+                    raise ValueError(f"Scan target must be a directory without a junction or symlink: {path}")
+                raise OSError("Scan target changed during refresh.")
+            identity = (info.st_dev, info.st_ino)
+            if self._root_ids.setdefault(path, identity) != identity:
+                raise OSError("Scan target changed during refresh.")
+        except OSError as exc:
+            self.unavailable_root = path
+            self.skipped += 1
+            raise OSError("Scan target unavailable or changed. Check the connection and retry.") from exc
 
     def _run(self):
         if not self.journal_only:
@@ -400,6 +412,10 @@ class Scanner:
                 db.execute("INSERT INTO inventory_receipt SELECT randomblob(16),1,randomblob(16),scanned FROM meta")
             db.execute("DELETE FROM scan_info")
             db.execute("INSERT INTO scan_info VALUES(?,?,?,?)", (config, *current, json.dumps(self.backends)))
+            # A source can disappear or be replaced while the worker is paused
+            # or rolling up totals. Only recheck roots this run actually used.
+            for root in self._root_ids:
+                self._validate_root(root)
             self.checkpoint()
 
     def _save_checkpoint(self, db, root, marker):

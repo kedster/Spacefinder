@@ -120,6 +120,7 @@ class App(DesktopTools, tk.Tk):
         self._category_totals = {}
         self.scanner = None
         self.stack = []  # (dir_id, name) breadcrumb
+        self._stale_source = ""
         self.tiles = {}
         self.thumbs = features.Thumbs(self)
         self._paths = None
@@ -153,7 +154,9 @@ class App(DesktopTools, tk.Tk):
         self.cancel_btn.pack(side="left")
         ttk.Button(top, text="Up", command=self.up).pack(side="left")
         self.status = tk.StringVar(value="No index. Pick a folder or drive and press Scan.")
-        ttk.Label(self, textvariable=self.status, anchor="w").pack(fill="x", padx=8)
+        status_line = ttk.Label(self, textvariable=self.status, anchor="w")
+        status_line.pack(fill="x", padx=8)
+        status_line.bind("<Configure>", lambda event: status_line.configure(wraplength=max(1, event.width - 4)))
 
         search = ttk.Frame(self)
         search.pack(fill="x", padx=6)
@@ -304,7 +307,7 @@ class App(DesktopTools, tk.Tk):
         self.tabs.add(frame, text=title)
 
     # ---- index / scan ----
-    def load_index(self, *, restore_settings=True, focus_path=None, preserve_zoom=False):
+    def load_index(self, *, restore_settings=True, focus_path=None, preserve_zoom=False, operation=None):
         if not has_index(self.db):
             return
         row = self.db.execute("SELECT root, scanned FROM meta").fetchone()
@@ -331,7 +334,11 @@ class App(DesktopTools, tk.Tk):
         else:
             n = self.db.execute("SELECT COUNT(*) FROM files").fetchone()[0]
         summary = self._index_stamp(row[1], skipped) + f" • {n:,} files"
-        if skipped or links:
+        if self._stale_source:
+            summary = f"{self._stale_source} • {summary}"
+        if operation:
+            summary = f"{operation} • {summary}"
+        if operation or skipped or links:
             summary += f" • {skipped:,} unreadable, {links:,} links skipped"
         if backends:
             summary += " • " + ", ".join(sorted(set(backends.values())))
@@ -363,6 +370,10 @@ class App(DesktopTools, tk.Tk):
         before = os.path.abspath(self.db_path) + ".scheduled" if scheduled and has_index(self.db) else None
 
         def work():
+        self._scan_label = ("Live NTFS update" if journal_only else "Scheduled scan" if scheduled else
+                            "Folder refresh" if changed else "Rescan" if incremental and self.stack else "Full scan")
+        self._scan_scheduled = scheduled
+        self._scan_index = self._retained_index()
             if before:
                 try:
                     with closing(connect(self.db_path)) as db:
@@ -386,7 +397,12 @@ class App(DesktopTools, tk.Tk):
         if not has_index(self.db):
             return "No previous index"
         scanned = self.db.execute("SELECT scanned FROM meta").fetchone()[0]
-        return self._index_stamp(scanned, scan_details(self.db)[1])
+        stamp = self._index_stamp(scanned, scan_details(self.db)[1])
+        return f"{self._stale_source} • {stamp}" if self._stale_source else stamp
+
+    def _scan_summary(self, s):
+        return (f"{self._scan_label} • {s.files:,} files • {s.dirs:,} folders • "
+                f"{s.skipped:,} unreadable • {s.links:,} links skipped")
 
     def _show_progress(self, s):
         if s.cancel:
@@ -395,8 +411,7 @@ class App(DesktopTools, tk.Tk):
             state = "Paused" if s.waiting.is_set() else "Pausing"
         else:
             state = "Updating" if s.journal_only else "Scanning"
-        self.status.set(f"{state} • {s.files:,} files • {s.dirs:,} folders • "
-                        f"{s.skipped:,} unreadable • {s.links:,} links skipped • {time.time() - self._t0:.0f}s")
+        self.status.set(f"{state} • {self._scan_summary(s)} • {time.time() - self._t0:.0f}s • {self._scan_index}")
 
     def _poll(self, focus=None, before=None):
         s = self.scanner
@@ -412,23 +427,27 @@ class App(DesktopTools, tk.Tk):
         if s.error:
             if s.journal_only:
                 self.follow_journal.set(False)
-                self.status.set("Live NTFS updates stopped • " + self._retained_index())
-                messagebox.showerror("Live NTFS updates", str(s.error), parent=self)
-            else:
-                self.status.set(f"Scan failed • {s.skipped:,} unreadable • {self._retained_index()}")
-                messagebox.showerror("Spacefinder", str(s.error))
+            if s.skipped and self.stack:
+                self._stale_source = (f"Stale • target unavailable or changed: {s.unavailable_root}"
+                                      if s.unavailable_root else "Stale • incomplete scan")
+            self.status.set(f"{label} • {self._scan_summary(s)} • {self._retained_index()}")
+            if not self._scan_scheduled:
+                messagebox.showerror("Live NTFS updates" if s.journal_only else "Spacefinder", str(s.error), parent=self)
+            label = "Live NTFS updates stopped" if s.journal_only else "Scan failed"
         elif s.cancelled:
             label = "Live NTFS updates stopped" if s.journal_only else "Scan canceled"
-            self.status.set(label + " • " + self._retained_index())
+            self.status.set(f"{label} • {self._scan_summary(s)} • {self._retained_index()}")
         elif s.journal_only:
             if s.dirs:
                 current_focus = self._dir_path(self.stack[-1][0]) if self.stack else None
                 self.load_index(restore_settings=False, focus_path=current_focus,
-                                preserve_zoom=bool(current_focus) or not focus)
+                                preserve_zoom=bool(current_focus) or not focus, operation=self._scan_label)
             elif self.status.get().startswith(("Pausing", "Paused", "Updating")):
                 self.status.set("Live NTFS updates idle • " + self._retained_index())
         else:
-            self.load_index(focus_path=focus)
+            if not s.changed:
+                self._stale_source = ""
+            self.load_index(focus_path=focus, operation=self._scan_label)
             if s.warnings and s.backend == "mft":
                 messagebox.showinfo("Spacefinder", "Used the directory crawler.\n\n"
                                     + "\n".join(f"{path}  {error}" for path, error in s.warnings.items()))
