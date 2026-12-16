@@ -1,7 +1,12 @@
+import csv
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from reports import export
+from searches import SearchCriteria
 from spacefinder import App, Scanner
 
 
@@ -38,6 +43,68 @@ class NativeTreeTests(unittest.TestCase):
     def names(self):
         return {row.name for row in self.app._result_rows.values()}
 
+    def test_saved_scope_survives_rebuild_and_limits_export(self):
+        a = self.app
+        for name in ("large.iso", "large.jpg", "new.jpg", "other.zip"):
+            file = self.alpha / name
+            with file.open("wb") as out:
+                out.truncate(2 << 20)
+            if name != "new.jpg":
+                os.utime(file, (1000000000, 1000000000))
+        self.scan()
+        a.load_index()
+        a.jump(a.db.execute("SELECT id FROM dirs WHERE name='alpha'").fetchone()[0])
+        a.min_size.set("> 1 MB")
+        a.min_age.set("> 30 days")
+        a.iso_btn.invoke()
+        a.type_buttons["Pictures"].invoke()
+        expected = {"large.iso", "large.jpg"}
+        self.assertEqual(self.names(), expected)
+        with patch("desktop_tools.simpledialog.askstring", return_value="Scoped"):
+            a.save_current_search()
+        a.restore_search(SearchCriteria(query="other.iso"))
+        a.min_age.set("Any age")
+        a.min_size.set("Any size")
+        self.assertEqual(self.names(), {"other.iso"})
+        rebuild = Scanner(str(self.root), db_path=self.index, backend="crawl", incremental=False)
+        rebuild.run()
+        self.assertIsNone(rebuild.error)
+        a.load_index()
+        saved = a.search_store.saved()[0][1]
+        a.restore_search(saved)
+        self.assertEqual(self.names(), expected)
+        self.assertEqual(set(a.selected_types()), {"Pictures", "ISO"})
+        self.assertEqual(a.stack[-1][1], "alpha")
+        target = Path(self.index).with_suffix(".csv")
+        export(a.db, str(target), **a.search_args())
+        with target.open(encoding="utf-8-sig", newline="") as data:
+            self.assertEqual({row["name"] for row in csv.DictReader(data)}, expected)
+        a.restore_search(SearchCriteria(query="other.iso"))
+        replacement = Scanner(str(self.beta), db_path=self.index, backend="crawl", incremental=False)
+        replacement.run()
+        self.assertIsNone(replacement.error)
+        a.load_index()
+        with patch("spacefinder.messagebox.showwarning") as warning:
+            a.restore_search(saved)
+            warning.assert_called_once()
+        self.assertEqual(self.names(), {"other.iso"})
+
+    def test_multi_target_save_rejects_changed_roots(self):
+        a = self.app
+        for roots in ([str(self.alpha), str(self.beta)], [str(self.root)]):
+            scan = Scanner(roots, db_path=self.index, backend="crawl", incremental=False)
+            scan.run()
+            self.assertIsNone(scan.error)
+            a.load_index()
+            if len(roots) > 1:
+                a.iso_btn.invoke()
+                criteria = SearchCriteria.from_json(a.search_criteria().to_json())
+                a.restore_search(criteria)
+                self.assertEqual(self.names(), {"windows.ISO", "other.iso"})
+        with patch("spacefinder.messagebox.showwarning") as warning:
+            a.restore_search(criteria)
+            warning.assert_called_once()
+
     def test_iso_scope_and_add_then_remove_on_rescan(self):
         selected = self.app.db.execute("SELECT id FROM dirs WHERE name='alpha'").fetchone()[0]
         self.app.jump(selected)
@@ -65,6 +132,42 @@ class NativeTreeTests(unittest.TestCase):
         self.app.q.set("log-13")
         self.app.run_search()
         self.assertEqual(self.names(), {"log-13.txt"})
+
+    def test_shared_type_buttons_are_off_then_filter_union_in_folder(self):
+        (self.alpha / "portrait.png").write_bytes(b"synthetic image fixture")
+        (self.beta / "outside.png").write_bytes(b"synthetic image fixture")
+        (self.alpha / "archive.zip").write_bytes(b"synthetic zip fixture")
+        self.scan()
+        self.app.load_index(focus_path=str(self.alpha))
+        a = self.app
+        self.assertFalse(any(state.get() for state in a.cat_vars.values()))
+        self.assertIs(a.iso_btn.master, a.type_buttons["Pictures"].master)
+        a.iso_btn.invoke()
+        self.assertEqual(self.names(), {"windows.ISO"})
+        self.assertEqual(a.search_args()["scope"], a.stack[-1][0])
+        a.type_buttons["Pictures"].invoke()
+        self.assertEqual(self.names(), {"windows.ISO", "portrait.png"})
+        self.assertTrue(a.cat_vars["ISO"].get())
+        self.assertTrue(a.cat_vars["Pictures"].get())
+        a.type_buttons["Pictures"].invoke()
+        self.assertEqual(self.names(), {"windows.ISO"})
+        a.iso_btn.invoke()
+        self.assertIn("portrait.png", self.names())
+        self.assertIn("archive.zip", self.names())
+        self.assertNotIn("outside.png", self.names())
+        self.assertFalse(any(state.get() for state in a.cat_vars.values()))
+        a.type_buttons["Archives"].invoke()
+        self.assertEqual(self.names(), {"archive.zip"})
+        a.color_mode.set("Age")
+        a.on_filter_change()
+        self.assertTrue(a.type_buttons["Archives"].winfo_ismapped())
+        self.assertTrue(a.cat_vars["Archives"].get())
+        a.iso_btn.invoke()
+        self.assertEqual(self.names(), {"archive.zip", "windows.ISO"})
+        a.geometry("520x760")
+        a.update()
+        self.assertTrue(a.iso_btn.winfo_ismapped())
+        self.assertGreater(a.tree.winfo_height(), 100)
 
     def test_top_filter_controls_reflow_and_results_keep_scroll_and_selection(self):
         a = self.app

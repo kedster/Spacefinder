@@ -17,6 +17,10 @@ class SearchCriteria:
     category: str = "All"
     extension: Optional[str] = None
     filters: ScanFilter = ScanFilter()
+    folders: tuple = ()
+    file_types: tuple = ()
+    size_label: str = "Any size"
+    age_label: str = "Any age"
 
     def __post_init__(self):
         object.__setattr__(self, "query", self.query.strip())
@@ -26,13 +30,20 @@ class SearchCriteria:
                 "filters": self.filters if self.filters != ScanFilter() else None}
 
     def to_json(self):
-        return json.dumps({"query": self.query, "category": self.category, "extension": self.extension,
-                           "filters": self.filters.to_dict()})
+        data = {"query": self.query, "category": self.category, "extension": self.extension,
+                "filters": self.filters.to_dict()}
+        if self.folders:
+            data.update(folders=self.folders, file_types=self.file_types,
+                        size_label=self.size_label, age_label=self.age_label)
+        return json.dumps(data)
 
     @classmethod
     def from_json(cls, stored):
         criteria = json.loads(stored)
-        return cls(criteria["query"], criteria["category"], criteria["extension"], ScanFilter(**criteria["filters"]))
+        return cls(criteria["query"], criteria["category"], criteria["extension"],
+                   ScanFilter(**criteria["filters"]), tuple(criteria.get("folders", ())),
+                   tuple(criteria.get("file_types", ())), criteria.get("size_label", "Any size"),
+                   criteria.get("age_label", "Any age"))
 
 
 class SearchStore:
