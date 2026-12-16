@@ -483,6 +483,23 @@ class ReviewPanel(tk.Toplevel):
         self.page(self.offset, message, selected, self.all_matches.get() and
                   self.scope_rows.decision == "All decisions" and not self.scope_rows.tag)
 
+    def enrichment_finished(self, message):
+        # A newly committed scan invalidates directory IDs and every previous selection.
+        current = lib.stamp(self.owner.db)
+        if self.base == current:
+            if self.current():
+                self.updated(message)
+            return
+        self.base = current
+        self.initial = ()
+        music = self.route.get() == "Music"
+        self.args = {} if music else self.owner.search_args()
+        self.scope.configure(text="All indexed music · Updated after scan." if music else
+                             "Updated main search after scan · Previous selection cleared.")
+        self.scope_rows = lib.Selection(self.index, self.args, self.route.get(), self.choice.get(),
+                                        self.tag_filter.get().strip(), completion=self.depth.get())
+        self.page(0, message)
+
     def edit(self, decision):
         spec = self.selection_spec()
         if not spec:

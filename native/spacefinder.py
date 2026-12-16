@@ -398,8 +398,11 @@ class App(DesktopTools, tk.Tk):
         else:
             self.enrich_btn.configure(text="Enrich index")
             pane = getattr(self, "_media_review", None)
-            if pane and pane.winfo_exists() and pane.idle and pane.current() and not pane.grab_current():
-                pane.updated(worker.status)
+            if pane and pane.winfo_exists():
+                if not pane.idle or pane.grab_current():
+                    self._enrich_timer = self.after(400, self._watch_enrichment)
+                else:
+                    pane.enrichment_finished(worker.status)
 
     def start_scan(self, incremental=True, *, changed=(), config=None, scheduled=False, journal_only=False):
         if getattr(self, "_moving_media", False):

@@ -195,6 +195,23 @@ class ScanAndTag(unittest.TestCase):
             self.assertEqual(app.enricher.full, 1)
             with lib.library(self.index) as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM enriched").fetchone()[0], 1)
+            pane.all_matches.set(True)
+            pane.tag_filter.insert(0, "Sonic Test")
+            (self.root/"second.mp3").write_bytes(song("Second"))
+            app.set_targets([str(self.root)])
+            app.backend.set("crawl")
+            app.start_scan()
+            end = time.monotonic()+10
+            while app.scanner and time.monotonic()<end:
+                app.update()
+                time.sleep(.02)
+            self.assertIsNone(app.scanner)
+            wait()
+            self.assertEqual(len(pane.rows), 2)
+            self.assertEqual(pane.route.get(), "Music")
+            self.assertEqual(pane.scope_rows.tag, "Sonic Test")
+            self.assertFalse(pane.all_matches.get())
+            self.assertFalse(pane.tree.selection())
 
     @unittest.skipUnless(os.name == "nt", "NTFS only")
     def test_after_move_metadata_and_tags_follow_the_track(self):
