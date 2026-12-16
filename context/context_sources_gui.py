@@ -1,6 +1,7 @@
 """Thin Tk view over the same local context Sources strategy CLI."""
 from __future__ import annotations
 
+import gc
 import queue
 import sqlite3
 import threading
@@ -32,6 +33,9 @@ def extraction_summary(db, source):
 
 class SourcesWindow(tk.Toplevel):
     def __init__(self, owner, path):
+        # A previous dialog can leave Tk widget cycles behind. Collect those
+        # on the owner thread before a refresh worker can finalize them.
+        gc.collect()
         super().__init__(owner)
         self.catalog_path=path
         self.title("Context Sources")
