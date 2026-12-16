@@ -43,6 +43,7 @@ class DesktopTools:
 
         sources = tk.Menu(menu, tearoff=False)
         sources.add_command(label="Manage sources…", command=self.manage_sources)
+        sources.add_command(label="Export and replay…", command=lambda: self.manage_sources(export=True))
         menu.add_cascade(label="Sources", menu=sources)
 
         searches = tk.Menu(menu, tearoff=False)
@@ -113,7 +114,7 @@ class DesktopTools:
                 self._book_window = review[0]
         self.background(prepare, opened)
 
-    def manage_sources(self):
+    def manage_sources(self, *, export=False):
         # The checkout and installed scripts have a context directory. The
         # portable archive and frozen app bundle those modules at top level.
         root = Path(__file__).resolve().parent
@@ -125,6 +126,9 @@ class DesktopTools:
             if str(folder) not in sys.path:
                 sys.path.insert(0, str(folder))
         try:
+            if export:
+                from export_window import open_exports
+                return open_exports(self)
             from context_sources_gui import open_context_sources
             open_context_sources(self)
         except (ImportError, OSError, sqlite3.Error):
