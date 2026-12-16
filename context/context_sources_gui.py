@@ -2,11 +2,30 @@
 from __future__ import annotations
 
 import queue
+import sqlite3
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from context_sources import Sources, desktop_db
+
+
+def extraction_summary(db, source):
+    # Count affected files in this source only. Do not display raw extractor
+    # notes, which may contain document-specific information.
+    partial, ocr = db.execute("""
+        SELECT count(DISTINCT CASE WHEN r.field='Extraction status' AND r.source='inventory'
+                                     AND r.value='partial' THEN f.id END),
+               count(DISTINCT CASE WHEN r.field='Extraction note' AND r.source='extractor status'
+                                     AND r.value LIKE '%:ocr:%' THEN f.id END)
+        FROM files f JOIN raw r ON r.file=f.id
+        WHERE f.root=? AND f.present=1 AND r.field IN ('Extraction status','Extraction note')
+    """, ("source:"+source,)).fetchone()
+    summary = f"\nFiles with partial extraction: {partial}" if partial else ""
+    if ocr:
+        summary += (f"\nOCR incomplete for {ocr} file(s). Native text fields were retained. "
+                    "Check English OCR data (SPACEFINDER_TESSDATA) and refresh.")
+    return summary
 
 
 class SourcesWindow(tk.Toplevel):
@@ -115,10 +134,14 @@ class SourcesWindow(tk.Toplevel):
         id=self.selected()
         if not id:return
         r=self.rows[id]
+        try:
+            summary=self.use(lambda s:extraction_summary(s.db,id)) if r["config"].get("body") else ""
+        except (OSError, sqlite3.Error, ValueError):
+            summary="\nExtraction details are unavailable."
         messagebox.showinfo("Context Source",
             f"{id} ({r['state']})\n{r['location'] or '(removed)'}\n"
             f"Last success: {r['last_success'] or 'none'}\n"
-            f"{r['error'] or 'No refresh error recorded.'}",
+            f"{r['error'] or 'No refresh error recorded.'}{summary}",
             parent=self)
 
     def refresh(self,all_sources):

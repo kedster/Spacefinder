@@ -42,7 +42,7 @@ def scan(catalog,root,root_id,*,reconcile=False):
      after=p.lstat()
      if islink(p,after) or (after.st_size,after.st_mtime_ns)!=(s.st_size,s.st_mtime_ns):
       errors['changed_during_read']+=1;continue
-     fields.extend(raw);status='extracted'
+     fields.extend(raw);status='partial' if any(row.kind=='warning' for row in raw) else 'extracted'
     except Exception as e:
      status='extraction_unavailable';errors[adapter+':'+type(e).__name__]+=1
    fields.append(Observation('Extraction status',status,'inventory'))

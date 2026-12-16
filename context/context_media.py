@@ -66,7 +66,7 @@ def _pillow():
     try:
         from PIL import ExifTags, Image
     except ImportError as exc:
-        raise RuntimeError("Image metadata requires the optional Pillow package") from exc
+        raise ValueError("Image metadata needs Pillow. Install the SpaceFinder readers and retry.") from exc
     return Image, ExifTags
 
 
