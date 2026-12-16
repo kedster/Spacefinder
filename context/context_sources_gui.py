@@ -63,8 +63,14 @@ class SourcesWindow(tk.Toplevel):
         self.tree.pack(fill="both",expand=True,padx=8,pady=3)
         self.tree.bind("<Double-1>",lambda e:self.details())
         self.tree.bind("<<TreeviewSelect>>", self.show_scope)
-        self.scope = ttk.Label(self, wraplength=870)
-        self.scope.pack(fill="x", padx=8, pady=3)
+        footer = ttk.Frame(self)
+        footer.pack(fill="x", padx=8, pady=3)
+        self.preview_window = None
+        evidence = ttk.Button(footer, text="Search evidence…", command=self.evidence)
+        evidence.pack(side="right", padx=2)
+        self.buttons.append(evidence)
+        self.scope = ttk.Label(footer, wraplength=690)
+        self.scope.pack(side="left", fill="x", expand=True)
         ttk.Label(self,textvariable=self.notice,wraplength=870).pack(fill="x",padx=8,pady=8)
         self.load()
 
@@ -74,6 +80,22 @@ class SourcesWindow(tk.Toplevel):
             self.poll_job = None
         self.notice = None
         super().destroy()
+
+    def evidence(self):
+        alias = self.selected()
+        if not alias:
+            return
+        if self.rows[alias]["state"] != "current" or self.rows[alias]["attempt"]:
+            self.notice.set("Evidence requires a current source. Complete a successful refresh first.")
+            return
+        if self.preview_window is not None and self.preview_window.winfo_exists():
+            if self.preview_window.alias == alias:
+                self.preview_window.lift()
+                self.preview_window.entry.focus_set()
+                return
+            self.preview_window.destroy()
+        from source_preview import EvidenceWindow
+        self.preview_window = EvidenceWindow(self, self.catalog_path, alias)
 
     def use(self,func):
         s=Sources(self.catalog_path)

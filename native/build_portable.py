@@ -23,7 +23,7 @@ def main():
     root = Path(__file__).resolve().parent
     context = (root.parent if root.name == "native" else root) / "context"
     modules = list(CONTEXT_MODULES)
-    modules.extend(("index_bundle", "export_window"))
+    modules.extend(("index_bundle", "export_window", "source_preview"))
     if (context / "transfer_registry.py").is_file() or (context / "evidence_transfer.py").is_file():
         modules.extend(("transfer_registry", "evidence_transfer"))
     for module in modules:

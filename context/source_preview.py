@@ -3,8 +3,12 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 import json
+import queue
 import re
 import sqlite3
+import threading
+import tkinter as tk
+from tkinter import ttk
 
 from context_catalog import APP_ID, pathkey
 from context_sources import digest, NOTE_EXT
@@ -183,3 +187,164 @@ def preview(path, hit, query):
                 f"Field • {hit.field} ({selected['kind']})\n"
                 f"Origin • {describe(selected)} · {selected['source']}\n\n"
                 f"{text or '(empty value)'}\n\n" + "\n".join(omitted))
+
+
+def run_search(path, alias, query, stop, events):
+    # No Tk objects are passed to the worker.
+    try:
+        result = search(path, alias, query, stop)
+    except Exception:
+        result = None
+    if not stop.is_set():
+        events.put(result)
+
+
+class EvidenceWindow(tk.Toplevel):
+    def __init__(self, owner, path, alias):
+        super().__init__(owner)
+        self.path = Path(path)
+        self.alias = alias
+        self.watcher = self.job = self.stop = None
+        self.hits = []
+        self.title(f"Evidence · {alias}")
+        self.geometry("850x580")
+        self.minsize(540, 420)
+        self.transient(owner)
+        panel = ttk.Frame(self, padding=12)
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text=f"Search evidence in {alias}", font=("Segoe UI", 14, "bold")).pack(anchor="w")
+        ttk.Label(panel, text="Search indexed fields and values. This view never opens the original files.",
+                  wraplength=500).pack(anchor="w", pady=(3, 8))
+        line = ttk.Frame(panel)
+        line.pack(fill="x")
+        self.submit = ttk.Button(line, text="Search", command=self.start)
+        self.submit.pack(side="right", padx=(6, 0))
+        self.entry = ttk.Entry(line)
+        self.entry.pack(side="left", fill="x", expand=True)
+        self.entry.bind("<Return>", self.start)
+        self.entry.focus_set()
+        self.notice = ttk.Label(panel, text="Enter a word or phrase.", wraplength=500)
+        self.notice.pack(fill="x", pady=6)
+        panes = ttk.Panedwindow(panel, orient="vertical")
+        panes.pack(fill="both", expand=True)
+        top, bottom = ttk.Frame(panes), ttk.Frame(panes)
+        panes.add(top, weight=2)
+        panes.add(bottom, weight=3)
+        self.results = ttk.Treeview(top, columns=("field", "sample", "origin"), show="headings",
+                                    selectmode="browse", height=6)
+        for col, label, width in (("field","Field",140), ("sample","Match",390), ("origin","Origin",205)):
+            self.results.heading(col, text=label)
+            self.results.column(col, width=width, minwidth=75)
+        self.results.bind("<<TreeviewSelect>>", self.select)
+        self.detail = tk.Text(bottom, height=10, wrap="word", font="TkDefaultFont",
+                              padx=9, pady=8, state="disabled", exportselection=False)
+        for parent, widget in ((top, self.results), (bottom, self.detail)):
+            scroll = ttk.Scrollbar(parent, command=widget.yview)
+            scroll.pack(side="right", fill="y")
+            widget.configure(yscrollcommand=scroll.set)
+            widget.pack(fill="both", expand=True)
+        self.display("Select a match to inspect the observation.")
+
+    def display(self, text):
+        self.detail.configure(state="normal")
+        self.detail.delete("1.0", "end")
+        self.detail.insert("1.0", text)
+        self.detail.configure(state="disabled")
+        self.detail.yview_moveto(0)
+
+    def reset(self, message):
+        if self.stop:
+            self.stop.set()
+            self.stop = None
+        if self.job:
+            self.after_cancel(self.job)
+            self.job = None
+        if self.watcher is not None:
+            self.watcher.close()
+            self.watcher = None
+        self.hits = []
+        self.results.delete(*self.results.get_children())
+        self.display("")
+        self.submit.configure(text="Search")
+        self.notice.configure(text=message)
+
+    def destroy(self):
+        self.reset("")
+        super().destroy()
+
+    def version(self):
+        # SQLite data_version is comparable only on the same connection.
+        info = self.path.stat()
+        return info.st_dev, info.st_ino, self.watcher.execute("PRAGMA data_version").fetchone()[0]
+
+    def valid(self):
+        try:
+            if self.watcher is not None and self.version() == self.baseline:
+                return True
+        except (OSError, sqlite3.Error):
+            pass
+        self.reset("The catalog changed or is unavailable. Search again.")
+        return False
+
+    def start(self, event=None):
+        if self.stop:
+            self.reset("Search canceled.")
+            return
+        self.reset("")
+        self.query = self.entry.get().strip()
+        if not 1 <= len(self.query) <= 256:
+            self.notice.configure(text="Enter between 1 and 256 characters.")
+            return
+        try:
+            self.watcher = reader(self.path)
+            self.baseline = self.version()
+        except (OSError, sqlite3.Error, ValueError):
+            self.reset("The catalog is unavailable.")
+            return
+        self.submit.configure(text="Cancel")
+        self.notice.configure(text="Searching the selected source…")
+        self.events = queue.Queue()
+        self.stop = threading.Event()
+        threading.Thread(target=run_search, daemon=True,
+                         args=(self.path, self.alias, self.query, self.stop, self.events)).start()
+        self.job = self.after(40, self.poll)
+
+    def poll(self):
+        self.job = None
+        if not self.valid():
+            return
+        if self.stop:
+            try:
+                result = self.events.get_nowait()
+            except queue.Empty:
+                self.job = self.after(60, self.poll)
+                return
+            self.submit.configure(text="Search")
+            self.stop = None
+            if result is None:
+                self.reset("Evidence unavailable. Check the source and refresh it before searching again.")
+                return
+            self.hits, more = result
+            for i, hit in enumerate(self.hits):
+                self.results.insert("", "end", iid=str(i), values=(hit.field, hit.sample, hit.provenance))
+            if not self.hits:
+                self.reset("No matching observations in this source.")
+                return
+            summary = f"First {LIMIT} matches shown. Refine your search for more." if more else (
+                f"{len(self.hits)} matching observation(s). Select a row to inspect it.")
+            self.notice.configure(text=summary)
+            self.results.selection_set("0")
+            self.results.focus("0")
+        self.job = self.after(400, self.poll)
+
+    def select(self, event=None):
+        selected = self.results.selection()
+        if not selected or not self.valid():
+            return
+        try:
+            text = preview(self.path, self.hits[int(selected[0])], self.query)
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError):
+            self.reset("This observation is unavailable. Search again.")
+            return
+        if self.valid():
+            self.display(text)
