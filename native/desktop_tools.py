@@ -25,6 +25,22 @@ def vortex_status(home, receiver):
     try:
         if any((receiver / name).exists() for name in ("REVOKED", "spacefinder.REVOKED")):
             return "Connection withdrawn"
+        if (home / "failure.json").is_file():
+            failure = json.loads((home / "failure.json").read_bytes())
+            reason = {
+                "unsupported_profile": "Unsupported metadata profile",
+                "unsupported_fields": "Unsupported metadata fields",
+                "unsupported_field_revision": "Unsupported field revision",
+                "registration_paused": "Publication paused",
+                "registration_mismatch": "Registration changed",
+                "missing_category_map": "Missing category registry",
+                "missing_fields": "Missing registered fields",
+                "missing_or_invalid_value": "Missing or invalid field value",
+                "missing_or_unapproved_fields": "Field coverage mismatch",
+                "receiver_event_limit": "Snapshot exceeds the receiver event limit",
+                "receiver_byte_limit": "Snapshot exceeds the receiver byte limit",
+            }.get(failure.get("reason"), "Incomplete inventory or delivery")
+            return reason + " · No current verified export"
         status = json.loads((home / "status.json").read_bytes())
         head = json.loads((receiver / "spacefinder.head.json").read_bytes())
         if head["state"] != "ready":
@@ -35,8 +51,21 @@ def vortex_status(home, receiver):
         if (proof["snapshot_id"] != status["snapshotId"] or head["count"] != status["eligible"]
                 or proof["applied_revision"] != proof["observed_revision"]):
             return "Waiting for Vortex to apply the new inventory"
-        return (f"Connected · {head['count']:,} installed file names\n"
-                f"Graph verified at {proof['applied_at']}")
+        if "profile" not in status:
+            return (f"Connected · {head['count']:,} installed file names · Name only\n"
+                    f"Graph verified at {proof['applied_at']}")
+        if (status["profile"] != "approved-metadata-v2" or status["schemaVersion"] != "2.0.0-draft"
+                or proof.get("field_registry_version") != status["profile"]):
+            return "Unsupported or mismatched RDF profile"
+        count, fields = status["records"], status["fields"]
+        if (status.get("complete") is not True or not fields or count < 1
+                or status["eligible"] != count * len(fields)
+                or status["pages"] != (status["eligible"] + 99) // 100
+                or status["emittedByField"] != {key: count for key in fields}):
+            return "Incomplete RDF field or record coverage"
+        description = "Name only" if set(fields) == {"name"} else ", ".join(sorted(fields))
+        return (f"Connected · {count:,} files · {head['count']:,} observations · {status['pages']:,} pages\n"
+                f"{status['profile']} · {description}\nGraph verified at {proof['applied_at']}")
     except (OSError, ValueError, KeyError, TypeError):
         return "No verified RDF receipt available"
 
@@ -155,9 +184,9 @@ class DesktopTools:
         panel = ttk.Frame(window, padding=18)
         panel.pack(fill="both", expand=True)
         ttk.Label(panel, text="Private Vortex graph", font=("Segoe UI", 14, "bold")).pack(anchor="w")
-        status = ttk.Label(panel, justify="left")
+        status = ttk.Label(panel, justify="left", wraplength=490)
         status.pack(anchor="w", pady=12)
-        ttk.Label(panel, text="SpaceFinder installation only · Names refresh every 4 minutes.\n"
+        ttk.Label(panel, text="SpaceFinder installation only · Metadata refreshes every 4 minutes.\n"
                               "Your personal search index stays separate.").pack(anchor="w")
         line = ttk.Frame(panel)
         line.pack(fill="x", pady=(16, 0))
