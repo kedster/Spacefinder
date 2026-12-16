@@ -334,7 +334,9 @@ class ReviewPanel(tk.Toplevel):
         for cancel in (self.stop, self.stop_models):
             if cancel:
                 cancel.set()
-        for job in (self.poll_id, self.models_id, self.metadata_job):
+        if self.metadata_job:
+            self.owner.after_cancel(self.metadata_job)
+        for job in (self.poll_id, self.models_id):
             if job:
                 self.after_cancel(job)
         super().destroy()
@@ -374,7 +376,7 @@ class ReviewPanel(tk.Toplevel):
             elapsed = int(time.monotonic() - worker.started)
             label = "Stopping metadata…" if active and worker.stop.is_set() else worker.status
             self.meta_status.configure(text=f"{label} · {elapsed}s" if active else label)
-        self.metadata_job = self.after(180, self.monitor_metadata)
+        self.metadata_job = self.owner.after(180, self.monitor_metadata)
 
     def stop_enrich(self):
         worker = getattr(self.owner.scanner, "enricher", None) or self.owner.enricher
