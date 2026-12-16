@@ -12,6 +12,7 @@ NATIVE = Path(__file__).resolve().parent
 # Use a fresh interpreter so the archive cannot borrow imports from the checkout.
 SMOKE = """
 import sys
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -41,6 +42,28 @@ try:
         sources.invoke(0)
         reopened = app._context_sources_window
         assert reopened is not window and reopened.rows["demo"]["state"] == "never"
+        (folder / "example.txt").touch()
+        reopened.use(lambda s: s.refresh("demo"))
+        reopened.load()
+        reopened.tree.selection_set("demo")
+        reopened.evidence()
+        preview = reopened.preview_window
+        preview.input.set("example")
+        preview.submit.invoke()
+        until = time.monotonic() + 5
+        while preview.stop and time.monotonic() < until:
+            app.update()
+            time.sleep(.01)
+        assert len(preview.hits) == 1
+        preview.save_button.invoke()
+        assert preview.tests[0].question == "example"
+        preview.rerun_button.invoke()
+        until = time.monotonic() + 5
+        while preview.stop and time.monotonic() < until:
+            app.update()
+            time.sleep(.01)
+        assert preview.tests[0].previous.count == 1
+        preview.destroy()
         assert not list(Path.cwd().glob("*.jsonl"))
 finally:
     app.close()
