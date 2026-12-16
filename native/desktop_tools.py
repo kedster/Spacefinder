@@ -157,7 +157,7 @@ class DesktopTools:
         ttk.Label(panel, text="Private Vortex graph", font=("Segoe UI", 14, "bold")).pack(anchor="w")
         status = ttk.Label(panel, justify="left")
         status.pack(anchor="w", pady=12)
-        ttk.Label(panel, text="SpaceFinder installation only · Names refresh every 3 minutes.\n"
+        ttk.Label(panel, text="SpaceFinder installation only · Names refresh every 4 minutes.\n"
                               "Your personal search index stays separate.").pack(anchor="w")
         line = ttk.Frame(panel)
         line.pack(fill="x", pady=(16, 0))
