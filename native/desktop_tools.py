@@ -41,7 +41,10 @@ def vortex_status(home, receiver):
                 "receiver_byte_limit": "Snapshot exceeds the receiver byte limit",
             }.get(failure.get("reason"), "Incomplete inventory or delivery")
             return reason + " · No current verified export"
-        status = json.loads((home / "status.json").read_bytes())
+        indexed = (home / "indexes.json").is_file()
+        if indexed and (home / "index-failure.json").is_file():
+            return "Index refresh failed · Last verified graph may be out of date"
+        status = json.loads((home / ("index-status.json" if indexed else "status.json")).read_bytes())
         head = json.loads((receiver / "spacefinder.head.json").read_bytes())
         if head["state"] != "ready":
             return "Waiting for Vortex to verify the inventory"
@@ -51,6 +54,20 @@ def vortex_status(home, receiver):
         if (proof["snapshot_id"] != status["snapshotId"] or head["count"] != status["eligible"]
                 or proof["applied_revision"] != proof["observed_revision"]):
             return "Waiting for Vortex to apply the new inventory"
+        if indexed:
+            catalogs = status["catalogs"]
+            if (proof["field_registry_version"] != "spacefinder-index-v3"
+                    or proof["graph_digest"] != status["digest"]
+                    or proof["applied_revision"] != status["revision"]
+                    or head["catalogs"] != catalogs or not catalogs
+                    or sum(c["files"] + c["folders"] for c in catalogs.values()) != head["count"]):
+                return "Waiting for Vortex to verify the indexed records"
+            rows = [f"Connected · {head['count']:,} indexed records"]
+            for name, c in catalogs.items():
+                rows.append(f"{name} · {c['files']:,} files · {c['folders']:,} folders · {c['scanned'][:10]}")
+            gaps = sum(c["skipped"] for c in catalogs.values())
+            rows.append(f"{gaps:,} skipped during scanning · Disk coverage unknown")
+            return "\n".join(rows)
         if "profile" not in status:
             return (f"Connected · {head['count']:,} installed file names · Name only\n"
                     f"Graph verified at {proof['applied_at']}")
@@ -186,8 +203,11 @@ class DesktopTools:
         ttk.Label(panel, text="Private Vortex graph", font=("Segoe UI", 14, "bold")).pack(anchor="w")
         status = ttk.Label(panel, justify="left", wraplength=490)
         status.pack(anchor="w", pady=12)
-        ttk.Label(panel, text="SpaceFinder installation only · Metadata refreshes every 4 minutes.\n"
-                              "Your personal search index stays separate.").pack(anchor="w")
+        description = ("Indexed metadata refreshes every 4 minutes. Rescan to update the index.\n"
+                       "In Vortex, try @vortex spacefinder @files, @folders, @logs or @videos."
+                       if (home / "indexes.json").is_file() else
+                       "SpaceFinder installation only · Metadata refreshes every 4 minutes.")
+        ttk.Label(panel, text=description, wraplength=490).pack(anchor="w")
         line = ttk.Frame(panel)
         line.pack(fill="x", pady=(16, 0))
 
