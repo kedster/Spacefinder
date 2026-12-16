@@ -5,6 +5,8 @@ import queue
 import sqlite3
 import threading
 import tkinter as tk
+from collections import Counter
+from contextlib import closing
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from context_sources import Sources, desktop_db
@@ -37,6 +39,9 @@ class SourcesWindow(tk.Toplevel):
         self.transient(owner)
         self.busy=False
         self.queue=queue.Queue()
+        self.poll_job = None
+        self.run_results = {}
+        self.rows = {}
         self.buttons=[]
         self.notice=tk.StringVar(value="Only explicitly enrolled sources are included. Context refresh never edits originals.")
         top=ttk.Frame(self); top.pack(fill="x",padx=8,pady=8)
@@ -46,15 +51,25 @@ class SourcesWindow(tk.Toplevel):
             ("Resume",lambda:self.manage("resume")), ("Remove",lambda:self.manage("remove")),
             ("Details",self.details)):
             b=ttk.Button(top,text=label,command=fn);b.pack(side="left",padx=2);self.buttons.append(b)
-        columns=("source","strategy","state","last_success","records","observations")
+        columns=("source","strategy","state","run","last_success","records","observations")
         self.tree=ttk.Treeview(self,columns=columns,show="headings",selectmode="browse")
-        for key,label,width in zip(columns,("Source","Strategy","State","Last successful refresh (UTC)","Records","Observations"),(130,103,95,245,78,93)):
+        for key,label,width in zip(columns,("Source","Strategy","State","Last run","Last successful refresh (UTC)","Records","Observations"),(120,90,80,100,245,75,105)):
             self.tree.heading(key,text=label)
             self.tree.column(key,width=width,stretch=key in ("source","last_success"))
         self.tree.pack(fill="both",expand=True,padx=8,pady=3)
         self.tree.bind("<Double-1>",lambda e:self.details())
+        self.tree.bind("<<TreeviewSelect>>", self.show_scope)
+        self.scope = ttk.Label(self, wraplength=870)
+        self.scope.pack(fill="x", padx=8, pady=3)
         ttk.Label(self,textvariable=self.notice,wraplength=870).pack(fill="x",padx=8,pady=8)
         self.load()
+
+    def destroy(self):
+        if self.poll_job is not None:
+            self.after_cancel(self.poll_job)
+            self.poll_job = None
+        self.notice = None
+        super().destroy()
 
     def use(self,func):
         s=Sources(self.catalog_path)
@@ -71,8 +86,22 @@ class SourcesWindow(tk.Toplevel):
         for item in self.tree.get_children():self.tree.delete(item)
         for id,r in self.rows.items():
             self.tree.insert("", "end",iid=id,values=(id,r["strategy"],r["state"],
-                             r["last_success"] or "",r["records"],r["observations"]))
+                             self.run_results.get(id, ""),r["last_success"] or "",r["records"],r["observations"]))
         if previous and previous[0] in self.rows:self.tree.selection_set(previous[0])
+        self.show_scope()
+
+    def show_scope(self, event=None):
+        selection = self.tree.selection()
+        row = self.rows.get(selection[0]) if selection else None
+        if not row:
+            text = "Select a source to see its scope."
+        else:
+            text = source_scope(row)
+            if row["location"]:
+                text += " • " + row["location"]
+            if len(text) > 160:
+                text = text[:157] + "… (see Details)"
+        self.scope.configure(text=text)
 
     def selected(self):
         ids=self.tree.selection()
@@ -114,6 +143,7 @@ class SourcesWindow(tk.Toplevel):
                   "columns":[x.strip() for x in c.split(",")]}
         try:
             self.use(lambda s:s.register(id.strip(),strategy,location,**args))
+            self.run_results.pop(id.strip(), None)
             self.notice.set("Source enrolled. It will not be read until you refresh it.")
             self.load()
         except Exception as e:self.notice.set(str(e)[:280] if isinstance(e,ValueError) else "Source could not be enrolled.")
@@ -121,11 +151,15 @@ class SourcesWindow(tk.Toplevel):
     def manage(self,action):
         id=self.selected()
         if not id:return
+        if action == "resume" and self.rows[id]["state"] != "paused":
+            self.notice.set("Only a paused source can be resumed.")
+            return
         if action=="remove" and not messagebox.askyesno("Remove context source?",
                 "Withdraw this source's context and corrections from this catalog? Original files and other sources are unchanged.",
                 default=messagebox.NO,parent=self):return
         try:
             self.use(lambda s:s.remove(id) if action=="remove" else s.set_paused(id,action=="pause"))
+            self.run_results.pop(id, None)
             self.load()
             self.notice.set("Source updated. Other sources were unchanged.")
         except Exception as e:self.notice.set(str(e)[:280] if isinstance(e,ValueError) else "Source could not be updated.")
@@ -140,6 +174,7 @@ class SourcesWindow(tk.Toplevel):
             summary="\nExtraction details are unavailable."
         messagebox.showinfo("Context Source",
             f"{id} ({r['state']})\n{r['location'] or '(removed)'}\n"
+            f"Strategy: {r['strategy']}\nScope: {source_scope(r)}\n"
             f"Last success: {r['last_success'] or 'none'}\n"
             f"{r['error'] or 'No refresh error recorded.'}{summary}",
             parent=self)
@@ -151,27 +186,74 @@ class SourcesWindow(tk.Toplevel):
         self.busy=True
         for b in self.buttons:b.state(["disabled"])
         self.notice.set("Refreshing in the background. Last complete context remains intact until verification succeeds.")
-        def work():
-            try:
-                rows=self.use(lambda s:s.refresh_all() if id is None else [s.refresh(id)])
-                self.queue.put(rows)
-            except Exception:self.queue.put(None)
-        threading.Thread(target=work,daemon=True).start()
-        self.after(120,self.poll)
+        self.run_results.clear()
+        for name in self.tree.get_children():
+            self.tree.set(name, "run", "")
+        threading.Thread(target=refresh_sources, args=(self.catalog_path, id, self.queue), daemon=True).start()
+        self.poll_job = self.after(120, self.poll)
 
     def poll(self):
-        try:r=self.queue.get_nowait()
-        except queue.Empty:
-            self.after(120,self.poll)
-            return
+        self.poll_job = None
+        while True:
+            try:
+                event, name, value = self.queue.get_nowait()
+            except queue.Empty:
+                self.poll_job = self.after(120, self.poll)
+                return
+            if event in {"done", "failed"}:
+                break
+            if event == "running":
+                self.notice.set(value + " • Last complete context remains searchable.")
+                label = "Refreshing"
+            else:
+                label = {"paused": "Skipped", "removed": "Skipped", "current": "Refreshed",
+                         "stale": "Stale", "error": "Error"}.get(value, "Incomplete")
+                self.run_results[name] = label
+            if self.tree.exists(name):
+                self.tree.set(name, "run", label)
         self.busy=False
         for b in self.buttons:b.state(["!disabled"])
         self.load()
-        if r is None:self.notice.set("Refresh could not start. Check that the catalog is available.")
-        elif not r:self.notice.set("No active sources are ready to refresh.")
+        if event == "failed":
+            self.notice.set("Refresh interrupted. Check the catalog and the last run column.")
+        elif not self.run_results:
+            self.notice.set("No sources are enrolled.")
         else:
-            counts={state:sum(x["state"]==state for x in r) for state in {x["state"] for x in r}}
-            self.notice.set("Refresh result: " + ", ".join(f"{state}: {n}" for state,n in sorted(counts.items())))
+            counts = Counter(self.run_results.values())
+            summary = " • ".join(f"{label}: {n}" for label, n in sorted(counts.items()))
+            if counts["Stale"]:
+                summary += " • Retained the last successful data for stale sources."
+            self.notice.set(summary)
+
+
+def source_scope(row):
+    if row["state"] == "removed":
+        return "Removed from this catalog"
+    cfg = row["config"]
+    if row["strategy"] in {"relational", "mysql"}:
+        return (f"View: {cfg['view']} • Key: {', '.join(cfg['pk'])} • "
+                f"Columns: {', '.join(cfg['columns'])}")
+    access = "Metadata and supported content" if cfg["body"] else "Metadata only"
+    if row["strategy"] == "vault":
+        return access + " • Includes: " + ", ".join(cfg["include"])
+    return access + " • Selected folder and descendants"
+
+
+def refresh_sources(path, selected, events):
+    """Send progress to the UI without retaining the window in the worker."""
+    try:
+        with closing(Sources(path)) as sources:
+            targets = sources.list() if selected is None else [sources.status(selected)]
+            for pos, row in enumerate(targets, 1):
+                name = row["id"]
+                if row["state"] not in {"removed", "paused"}:
+                    events.put(("running", name, f"Refreshing {name} ({pos}/{len(targets)})"))
+                    row = sources.refresh(name)
+                events.put(("result", name, row["state"]))
+    except Exception:
+        events.put(("failed", None, None))
+    else:
+        events.put(("done", None, None))
 
 
 def open_context_sources(owner):
