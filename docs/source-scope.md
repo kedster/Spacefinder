@@ -7,6 +7,6 @@
 | config/ | Placeholder-only app settings shapes |
 | docs/disaster-recovery.md and tools/scratch_restore.py | Native SQLite recovery plan and synthetic scratch verifier |
 
-The installed native entry point is kept separate from the context distribution. The original context build can hook its source picker into its own desktop menu; the standalone first-party context source and CLI are present here, not implicitly attached to the native menus. No separate experimental user interface is included.
+Open **Sources → Manage sources…** in SpaceFinder to enroll and manage sources. Opening the manager does not refresh a source or authorize publication. It uses a separate `<index-stem>.context-sources.sqlite` catalog beside the native index. The portable build includes the source manager and adapters. The Name-only producer is a local Python API. The receiving RDF service runs separately.
 
 Not included: any graph engine, publishing or orchestration pipeline, stores, graph content, queries with personal data, private runtime settings, user photos or documents, generated indexes and exports, vaults, third-party runtime binaries, or legacy repository histories. Source presence is not a license grant. No third-party bundle or license assertion is supplied; the maintainer should complete the release and licensing review before publication.

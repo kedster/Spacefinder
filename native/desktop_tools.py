@@ -8,6 +8,7 @@ import threading
 import tkinter as tk
 from collections import Counter
 from contextlib import closing
+from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from commands import date_arg, size_arg
@@ -40,6 +41,10 @@ class DesktopTools:
                              command=self.launch_elevated, state="disabled" if is_admin() else "normal")
         menu.add_cascade(label="Scan", menu=scan)
 
+        sources = tk.Menu(menu, tearoff=False)
+        sources.add_command(label="Manage sources…", command=self.manage_sources)
+        menu.add_cascade(label="Sources", menu=sources)
+
         searches = tk.Menu(menu, tearoff=False)
         searches.add_command(label="Save current search…", command=self.save_current_search)
         for label, entries, action in (
@@ -71,6 +76,23 @@ class DesktopTools:
         view.add_command(label="Folder columns…", command=self.choose_columns)
         view.add_checkbutton(label="Dark mode", variable=self.dark, command=self.apply_theme)
         menu.add_cascade(label="View", menu=view)
+
+    def manage_sources(self):
+        # The checkout and installed scripts have a context directory. The
+        # portable archive and frozen app bundle those modules at top level.
+        root = Path(__file__).resolve().parent
+        if not getattr(sys, "frozen", False) and root.is_dir():
+            folder = (root.parent if root.name == "native" else root) / "context"
+            if not (folder / "context_sources_gui.py").is_file():
+                messagebox.showerror("Sources", "The SpaceFinder source tools are missing.", parent=self)
+                return
+            if str(folder) not in sys.path:
+                sys.path.insert(0, str(folder))
+        try:
+            from context_sources_gui import open_context_sources
+            open_context_sources(self)
+        except (ImportError, OSError, sqlite3.Error):
+            messagebox.showerror("Sources", "SpaceFinder could not open the source manager.", parent=self)
 
     def populate_search_menu(self, menu, load, action):
         menu.delete(0, "end")

@@ -9,6 +9,9 @@ from tempfile import TemporaryDirectory
 
 MODULES = ("spacefinder", "features", "scan_core", "windows_disk", "reports", "commands",
            "desktop_tools", "scheduling", "searches", "file_operations")
+CONTEXT_MODULES = ("context_catalog", "context_cli", "context_sources", "context_sources_gui",
+                   "context_documents", "context_document_engine", "context_media",
+                   "context_office", "context_video_frames")
 
 
 def main():
@@ -17,6 +20,13 @@ def main():
     parser.add_argument("--output-dir", type=Path, default=Path("dist"))
     args = parser.parse_args()
     root = Path(__file__).resolve().parent
+    context = (root.parent if root.name == "native" else root) / "context"
+    modules = list(CONTEXT_MODULES)
+    if (context / "transfer_registry.py").is_file() or (context / "evidence_transfer.py").is_file():
+        modules.extend(("transfer_registry", "evidence_transfer"))
+    for module in modules:
+        if not (context / (module + ".py")).is_file():
+            parser.error(f"Missing SpaceFinder source module: {module}")
     output = args.output_dir.resolve()
     output.mkdir(parents=True, exist_ok=True)
     if args.exe:
@@ -25,6 +35,7 @@ def main():
         with TemporaryDirectory(prefix="spacefinder-build-") as work:
             subprocess.run([sys.executable, "-m", "PyInstaller", "--onefile", "--noconfirm", "--name", "Spacefinder",
                             "--distpath", str(output), "--workpath", work, "--specpath", work,
+                            "--paths", str(context), *("--hidden-import=" + name for name in modules),
                             str(root / "spacefinder.py")], check=True)
         print(output / "Spacefinder.exe")
     else:
@@ -33,6 +44,8 @@ def main():
             staging = Path(temp)
             for module in MODULES:
                 shutil.copyfile(root / (module + ".py"), staging / (module + ".py"))
+            for module in modules:
+                shutil.copyfile(context / (module + ".py"), staging / (module + ".py"))
             (staging / "__main__.py").write_text("from spacefinder import main\nraise SystemExit(main())\n",
                                                 encoding="utf-8")
             zipapp.create_archive(staging, archive, compressed=True)
