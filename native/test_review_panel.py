@@ -148,11 +148,65 @@ class MediaWorkflow(unittest.TestCase):
             self.assertFalse(review.call_args.kwargs["include_content"])
             self.assertEqual(w.rows[key][1][0], "Unreviewed")
             self.assertIn("uncertain", w.detail.get("1.0", "end"))
+            self.assertIn("1/1 files", w.ai_status["text"])
+            self.assertEqual(w.tree.set(key,"ai"), "Mixed")
             w.suggest()
             w.edit(None)
             self.wait()
             self.assertEqual(w.rows[key][1][1], "sunset")
         self.assertTrue((self.src / "sunset.mkv").is_file())
+
+    def test_start_review_default_goal_all_scope_confirmation_and_live_stop(self):
+        self.open_panel()
+        w = self.pane
+        self.assertEqual(w.compare["text"], "Start AI review")
+        def blocked(*args, **kwargs):
+            kwargs["on_model"](2, "second")
+            kwargs["cancel"].wait(4)
+            return []
+        w.models.selection_set(0, "end")
+        with patch("media_models.review_file", side_effect=blocked) as model, \
+                patch("review_panel.messagebox.askyesno", return_value=False) as confirm:
+            w.compare.invoke()
+            self.assertIn("all matching files", confirm.call_args.args[1])
+            model.assert_not_called()
+            confirm.return_value = True
+            w.compare.invoke()
+            end = time.monotonic()+3
+            while "Model 2/2" not in w.ai_status["text"] and time.monotonic() < end:
+                self.app.update()
+                time.sleep(.02)
+            self.assertIn("File 1/6",w.ai_status["text"])
+            self.assertIn("Model 2/2",w.ai_status["text"])
+            self.assertEqual(float(w.ai_bar["maximum"]), 6)
+            w.stop_button.invoke()
+            self.wait()
+        self.assertIn("Stopped", w.ai_status["text"])
+        self.assertEqual(model.call_count, 1)
+        self.assertTrue(all(not data[3] for row,data in w.rows.values()))
+
+    def test_progress_visible_and_stoppable_from_review_during_metadata_job(self):
+        self.open_panel()
+        w = self.pane
+        release = threading.Event()
+        def slow_reader(*args):
+            release.wait(5)
+            return {"title":"Demo"}
+        with patch("enrichment.read",side_effect=slow_reader):
+            try:
+                w.enrich_button.invoke()
+                end = time.monotonic()+3
+                while "Pass 1" not in w.meta_status["text"] and time.monotonic()<end:
+                    self.app.update()
+                    time.sleep(.025)
+                self.assertIn("Pass 1",w.meta_status["text"])
+                self.assertGreater(float(w.meta_bar["maximum"]),0)
+                w.stop_metadata.invoke()
+                self.assertTrue(self.app.enricher.stop.is_set())
+            finally:
+                release.set()
+                self.app.enricher.join(5)
+        self.assertFalse(self.app.enricher.is_alive())
 
     @unittest.skipUnless(os.name == "nt", "Windows NTFS move")
     def test_ui_verified_move_tag_and_refresh(self):

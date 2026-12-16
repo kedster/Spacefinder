@@ -267,7 +267,8 @@ def _verdict(name, packet, image, label, cancel):
     return dict(result, model=name, evidence=label)
 
 
-def review_file(row, target, models, *, include_content=False, cancel=None, excluded=()):
+def review_file(row, target, models, *, include_content=False, cancel=None, excluded=(),
+                metadata=None, on_model=None):
     """Review a reports.FileRow on a worker thread. No catalog or file writes."""
     _check(cancel)
     if not isinstance(target, str) or not target.strip() or len(target) > 1000 or target.strip() != _sample(target):
@@ -290,6 +291,17 @@ def review_file(row, target, models, *, include_content=False, cancel=None, excl
         packet = dict(target=target.strip(), name=row.name, category=row.category, extension=row.extension,
                       size=row.size, modified=row.modified)
         image, label = None, "indexed metadata"
+        if metadata:
+            # Only descriptive fields, never paths, thumbnail bytes, excerpts or previous decisions.
+            selected = {}
+            for key in ("title", "artist", "album", "genre", "track", "date", "duration",
+                        "codec", "author", "language", "publisher", "kind", "format"):
+                value = _sample(str(metadata.get(key) or ""))[:180]
+                if value:
+                    selected[key] = value
+            if selected:
+                packet["media_fields"] = selected
+                label = "indexed and extracted metadata"
         if include_content:
             _check(cancel)
             try:
@@ -302,8 +314,10 @@ def review_file(row, target, models, *, include_content=False, cancel=None, excl
         _check(cancel)
         installed = _installed(cancel)
         results = []
-        for name in names:
+        for position, name in enumerate(names, 1):
             _check(cancel)
+            if on_model:
+                on_model(position, name)
             try:
                 caps = _capabilities(name, installed[name], cancel) if name in installed else ()
                 if not caps:

@@ -116,6 +116,8 @@ class ReviewPanel(tk.Toplevel):
         self.controls = []
         self.metadata_job = None
         self.last_worker = None
+        self.review_started = None
+        self.review_message = ""
         self.all_matches = tk.BooleanVar(self)
         self.content = tk.BooleanVar(self)
         self.filters = []
@@ -124,6 +126,10 @@ class ReviewPanel(tk.Toplevel):
         body.pack(fill="both", expand=True)
         top = self.line(body)
         ttk.Label(top, text="AI Review", font=("Segoe UI", 16, "bold")).pack(side="left")
+        ttk.Style(self).configure("Review.TButton", font=("Segoe UI", 10, "bold"), padding=(10, 4))
+        self.compare = ttk.Button(top, text="Start AI review", command=self.analyze, style="Review.TButton")
+        self.compare.pack(side="left", padx=10)
+        self.controls.append(self.compare)
         self.button(top, "Use full search", lambda: self.use_search(full=True))
         self.button(top, "Move history", self.history)
         self.button(top, "Retry index update", self.retry)
@@ -160,7 +166,7 @@ class ReviewPanel(tk.Toplevel):
         left.pack(side="left", fill="both", expand=True, padx=(0, 8))
         self.goal = ttk.Entry(left, width=28)
         self.goal.pack(fill="x")
-        ttk.Label(left, text="Describe the item. Each model gives a separate opinion.", wraplength=350).pack(anchor="w")
+        ttk.Label(left, text="Optional goal. Leave blank to identify and tag items.", wraplength=340).pack(anchor="w")
         content = ttk.Checkbutton(left, text="Include content samples when supported", variable=self.content)
         content.pack(anchor="w")
         self.controls.extend([self.goal, content])
@@ -178,11 +184,14 @@ class ReviewPanel(tk.Toplevel):
         side.pack(side="right", padx=6)
         self.refresh_models = ttk.Button(side, text="Reload models", command=self.find_models)
         self.refresh_models.pack(fill="x")
-        self.compare = ttk.Button(side, text="Review selected", command=self.analyze)
-        self.compare.pack(fill="x", pady=4)
-        self.controls.append(self.compare)
         self.stop_button = ttk.Button(side, text="Stop", command=self.cancel, state="disabled")
-        self.stop_button.pack(fill="x")
+        self.stop_button.pack(fill="x", pady=4)
+        meter = self.line(body)
+        self.ai_bar = ttk.Progressbar(meter, length=175)
+        self.ai_bar.pack(side="right", padx=6)
+        self.ai_status = ttk.Label(meter, text="AI idle · Select files, choose models and click Start AI review.")
+        self.ai_status.pack(side="left", fill="x", expand=True)
+        self.ai_status.bind("<Configure>", lambda e: self.ai_status.configure(wraplength=max(1, e.width-3)))
 
         nav = self.line(body)
         self.back = self.button(nav, "Previous", lambda: self.page(self.offset-lib.PAGE))
@@ -216,10 +225,10 @@ class ReviewPanel(tk.Toplevel):
         listing, info = ttk.Frame(panes), ttk.Frame(panes)
         panes.add(listing, weight=3)
         panes.add(info, weight=2)
-        self.tree = ttk.Treeview(listing, columns=("name", "type", "size", "depth", "decision", "tags"),
+        self.tree = ttk.Treeview(listing, columns=("name", "type", "size", "depth", "ai", "decision", "tags"),
                                  show="headings", height=8, selectmode="extended")
-        for key, title, width in zip(self.tree["columns"], ("File", "Type", "Size", "Metadata", "Decision", "Tags"),
-                                    (165, 73, 70, 95, 83, 120)):
+        for key, title, width in zip(self.tree["columns"], ("File", "Type", "Size", "Metadata", "AI", "Decision", "Tags"),
+                                    (152, 68, 65, 92, 88, 78, 104)):
             self.tree.heading(key, text=title)
             self.tree.column(key, minwidth=52, width=width)
         self.tree.bind("<<TreeviewSelect>>", self.selection)
@@ -306,7 +315,14 @@ class ReviewPanel(tk.Toplevel):
                 self.poll_id = self.after(60, self.poll)
                 return
             if kind == "progress":
-                self.notice.configure(text=data)
+                if isinstance(data, lib.ReviewProgress):
+                    self.review_message = data.text
+                    if data.total:
+                        self.ai_bar.stop()
+                        self.ai_bar.configure(mode="determinate", maximum=data.total, value=data.saved)
+                    self.show_review()
+                else:
+                    self.notice.configure(text=data)
                 continue
             self.idle = True
             self.owner._moving_media = False
@@ -314,6 +330,15 @@ class ReviewPanel(tk.Toplevel):
             for control in self.controls:
                 control.state(["!disabled"])
             self.nav()
+            if self.review_started is not None:
+                self.review_started = None
+                self.ai_status.configure(text=data)
+                if str(self.ai_bar["mode"]) == "indeterminate":
+                    self.ai_bar.stop()
+                    self.ai_bar.configure(mode="determinate", value=0)
+                self.stop_button.configure(text="Stop")
+                self.models.configure(state="normal")
+                self.refresh_models.state(["!disabled"])
             if kind == "error":
                 self.notice.configure(text=data)
             else:
@@ -322,6 +347,8 @@ class ReviewPanel(tk.Toplevel):
 
     def cancel(self):
         self.stop.set()
+        if self.review_started is not None:
+            self.review_message = "Stopping AI review · Saved results will be kept"
         self.notice.configure(text="Stopping after the current operation…")
 
     def close(self):
@@ -356,7 +383,13 @@ class ReviewPanel(tk.Toplevel):
                                    if music else label + "  ·  Use full search to include every page of the main search."))
         self.filter()
 
+    def show_review(self):
+        if self.review_started is not None:
+            elapsed = int(time.monotonic() - self.review_started)
+            self.ai_status.configure(text=f"AI · {self.review_message} · {elapsed//60}:{elapsed%60:02d}")
+
     def monitor_metadata(self):
+        self.show_review()
         worker = getattr(self.owner.scanner, "enricher", None) or self.owner.enricher
         active = bool(worker and worker.is_alive())
         self.stop_metadata.configure(state="normal" if active and not worker.stop.is_set() else "disabled")
@@ -446,13 +479,16 @@ class ReviewPanel(tk.Toplevel):
                 self.page(0, message)
                 return
             for i, (row, data) in enumerate(rows):
-                state, tags, _, _ = data
+                state, tags, _, answers = data
                 key = str(i)
                 self.rows[key] = row, data
                 info = self.metadata.get(row.path)
                 depth = info["state"] if info else "Not processed"
+                verdicts = {"Unavailable" if a["evidence"] == "unavailable"
+                            else a["verdict"].replace("_", " ").capitalize() for a in answers}
+                ai = "Mixed" if len(verdicts)>1 else next(iter(verdicts), "Not run")
                 self.tree.insert("", "end", iid=key,
-                                 values=(row.name, row.category, human(row.size), depth, state, tags))
+                                 values=(row.name, row.category, human(row.size), depth, ai, state, tags))
                 if retain and row.path in retain:
                     self.tree.selection_add(key)
             self.all_matches.set(bool(rows and keep_all))
@@ -482,6 +518,11 @@ class ReviewPanel(tk.Toplevel):
             return
         row, (state, tags, target, answers) = self.rows[selected[0]]
         lines = [row.path, f"{state} · {tags or 'No tags'}"]
+        if answers:
+            lines.append(target)
+            for answer in answers:
+                lines.append(f"{answer['model']}  ·  {answer['verdict']}\n{answer['reason']}\n"
+                             f"Evidence · {answer['evidence']}\nTags · {', '.join(answer['tags']) or 'None'}")
         info = self.metadata.get(row.path)
         if info:
             fields = info["fields"]
@@ -493,10 +534,8 @@ class ReviewPanel(tk.Toplevel):
                          if key not in ("tags", "excerpt"))
         elif row.extension in enrichment.ROUTES:
             lines.append(f"Select {self.enrich_button['text']} to read embedded metadata.")
-        lines.append(target or "No model review yet.")
-        for answer in answers:
-            lines.append(f"{answer['model']}  ·  {answer['verdict']}\n{answer['reason']}\n"
-                         f"Evidence · {answer['evidence']}\nTags · {', '.join(answer['tags']) or 'None'}")
+        if not answers:
+            lines.append("No model review yet. Click Start AI review.")
         write(self.detail, "\n\n".join(lines))
         self.artwork = None
         if info and info["cover"]:
@@ -589,19 +628,40 @@ class ReviewPanel(tk.Toplevel):
         self.job("Saving review metadata…", lib.edit, (self.index, spec, decision, tags), self.updated)
 
     def analyze(self):
-        spec = self.selection_spec()
-        if not spec:
+        if not self.idle or not self.current():
             return
+        if not self.rows:
+            self.ai_status.configure(text="No files match the current search. Change the filters first.")
+            return
+        ask_all = not self.all_matches.get() and not self.tree.selection()
+        spec = self.scope_rows if ask_all else self.selection_spec()
         target = self.goal.get().strip()
+        if not target:
+            target = ("Identify music tracks and suggest artist, album and genre tags from the supplied evidence."
+                      if self.route.get() in ("Music", "Audio") else
+                      "Identify the type and subject of each file and suggest tags from the available evidence.")
         models = [self.models.get(i) for i in self.models.curselection()]
-        if not models or not target or len(target)>1000 or "/" in target or "\\" in target:
-            self.notice.configure(text="Choose local models and describe your target in 1–1,000 characters without paths.")
+        if not models or self.models_id:
+            self.ai_status.configure(text="Select a local model first. If the list is empty, check Ollama and reload.")
             return
-        evidence = "names and metadata" + (" plus supported text, media or image samples" if self.content.get() else "")
-        scope = "all matching files across every page" if self.all_matches.get() else f"{len(spec):,} selected files"
-        if messagebox.askyesno("Review with local Ollama",
-                               f"Send {evidence} for {scope} to {len(models)} local model(s)?\n\n"
-                               "This replaces prior suggestions. You decide what to keep and move.", parent=self):
+        if len(target)>1000 or "/" in target or "\\" in target:
+            self.ai_status.configure(text="Describe your target in up to 1,000 characters without paths.")
+            return
+        evidence = "names and extracted metadata" + (" plus supported content samples" if self.content.get() else "")
+        scope = ("all matching files across every page" if isinstance(spec, lib.Selection)
+                 else f"{len(spec):,} selected files")
+        lead = "No rows selected. " if ask_all else ""
+        if messagebox.askyesno("Start AI review", f"{lead}Review {scope} with {len(models)} local model(s)?\n\n"
+                               f"{target}\n\nOllama receives {evidence}. This replaces previous suggestions. "
+                               "Your tags and decisions stay unchanged.", parent=self, default="no"):
+            self.review_started = time.monotonic()
+            self.review_message = "Counting selected files…"
+            self.show_review()
+            self.ai_bar.configure(mode="indeterminate")
+            self.ai_bar.start()
+            self.stop_button.configure(text="Stop AI review")
+            self.models.configure(state="disabled")
+            self.refresh_models.state(["disabled"])
             self.job("Reviewing…", lib.analyze, (self.index, spec, target, models, self.content.get()), self.updated)
 
     def preview(self):

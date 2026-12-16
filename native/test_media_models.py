@@ -116,6 +116,18 @@ class ModelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             review.review_file(self.row("cloud.txt"), "test", ["fixture:cloud"])
 
+    def test_review_uses_extracted_fields_and_reports_each_model(self):
+        progress = []
+        fields = {"artist":"Quartet", "album":"Lunar Suite", "description":"private note",
+                  "track":"1", "cover":b"thumbnail", "title":"C:/private.txt", "excerpt":"private body"}
+        review.review_file(self.row("song.mp3"), "Music", ["text:1","vision:2"],
+                           metadata=fields, on_model=lambda pos,name: progress.append((pos,name)))
+        self.assertEqual(progress, [(1,"text:1"),(2,"vision:2")])
+        for message in self.requests():
+            packet = json.loads(message["content"])
+            self.assertEqual(packet["media_fields"], {"artist":"Quartet", "album":"Lunar Suite", "track":"1"})
+            self.assertNotIn("private",message["content"])
+
     def test_every_type_is_metadata_only_by_default(self):
         for ext in ("jpg", "mkv", "wav", "pdf", "py", "iso", "exe", "unknown"):
             row = self.row("sample." + ext, b"never reveal this")

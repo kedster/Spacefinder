@@ -1,5 +1,6 @@
 """Local media review metadata, selection and durable migration receipts."""
 from contextlib import closing, contextmanager
+from concurrent.futures import CancelledError
 from dataclasses import dataclass, replace
 import json
 import os
@@ -215,20 +216,57 @@ def edit(index, selection, decision, tags, cancel, progress):
     return f"Updated {count:,} files in SpaceFinder."
 
 
+@dataclass(frozen=True)
+class ReviewProgress:
+    saved: int
+    total: int
+    text: str
+
+
 def analyze(index, selection, target, models, content, cancel, progress):
     from media_models import review_file
-    count = 0
-    with library(index) as db:
-        for row in chosen(selection, db, cancel):
-            progress(f"Reviewing file {count+1:,} with {len(models)} model(s)…")
-            answers = review_file(row, target, models, include_content=content, cancel=cancel,
-                                  excluded=index_artifacts(index))
+    count = failed = 0
+    votes = {"match": 0, "no_match": 0, "uncertain": 0}
+    # Freeze the selection before inference. Release the main index read transaction
+    # instead of holding it open while local models work through a large search.
+    with library(index) as db, closing(sqlite3.connect("")) as work:
+        work.execute("CREATE TABLE batch(item TEXT)")
+        for i, row in enumerate(chosen(selection, db, cancel), 1):
+            work.execute("INSERT INTO batch VALUES (?)", (json.dumps(row),))
+            if i % 1000 == 0:
+                progress(ReviewProgress(0, 0, f"Counting selected files · {i:,}"))
+        total = work.execute("SELECT count(*) FROM batch").fetchone()[0]
+
+        def report(position, name):
+            progress(ReviewProgress(count, total, f"File {count+1:,}/{total:,} · Model "
+                                    f"{position}/{len(models)} · {name} · {count:,} saved"))
+
+        for (raw,) in work.execute("SELECT item FROM batch ORDER BY rowid"):
+            if cancel.is_set():
+                break
+            row = FileRow(*json.loads(raw))
+            meta = enrichment(db, row)
+            report(1, models[0])
+            try:
+                answers = review_file(row, target, models, include_content=content, cancel=cancel,
+                                      excluded=index_artifacts(index), on_model=report,
+                                      metadata=meta["fields"] if meta else None)
+            except CancelledError:
+                break
             if cancel.is_set():
                 break
             with db:
                 save(db, row, target=target, answers=answers)
             count += 1
-    return f"Reviewed {count:,} files. Choose Keep or Skip after comparing the suggestions."
+            for answer in answers:
+                if answer["evidence"] == "unavailable":
+                    failed += 1
+                else:
+                    votes[answer["verdict"]] += 1
+            progress(ReviewProgress(count, total, f"Saved {count:,}/{total:,} files"))
+    state = "Stopped" if cancel.is_set() else "Finished"
+    return (f"{state} · {count:,}/{total:,} files · Model answers · {votes['match']:,} match · "
+            f"{votes['no_match']:,} no match · {votes['uncertain']:,} uncertain · {failed:,} unavailable")
 
 
 def app_component(path):
