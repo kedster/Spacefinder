@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import os
 import shutil
@@ -72,6 +73,22 @@ class VortexTests(unittest.TestCase):
         (self.home / "spacefinder.REVOKED").touch()
         with self.assertRaises(ValueError):
             vp.refresh(self.home)
+
+    def test_pending_delivery_survives_an_overlapping_refresh(self):
+        now = vp.datetime.now(vp.timezone.utc)
+        self.packet.write_bytes(b"pending")
+        status = dict(snapshotId="a", observedAt=vp.utc(now), expiresAt=vp.utc(now+vp.timedelta(minutes=15)),
+                      packetDigest=hashlib.sha256(b"pending").hexdigest())
+        vp.save(self.home / "status.json", status)
+        self.assertTrue(vp.pending(self.home, self.inbox, "a", now))
+        self.assertFalse(vp.pending(self.home, self.inbox, "b", now))
+        self.assertFalse(vp.pending(self.home, self.inbox, "a", now+vp.timedelta(minutes=11)))
+        head = dict(state="ready", receipt=dict(snapshot_id="a", observed_at="older"))
+        vp.save(self.home / "spacefinder.head.json", head)
+        self.assertTrue(vp.pending(self.home, self.inbox, "a", now))
+        head["receipt"]["observed_at"] = status["observedAt"]
+        vp.save(self.home / "spacefinder.head.json", head)
+        self.assertFalse(vp.pending(self.home, self.inbox, "a", now))
 
     def test_escapes_are_rejected(self):
         with self.assertRaises(ValueError):

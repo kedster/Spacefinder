@@ -161,6 +161,27 @@ def snapshot(permit, records, generation, completed):
     return dict(binding=binding, manifest=b64(encode(manifest) + b"\n"), pages=pages)
 
 
+def pending(home, inbox, snapshot_id, now):
+    """Avoid replacing identical signed bytes during a long Jena readback."""
+    try:
+        last = json.loads((home / "status.json").read_bytes())
+        if last["snapshotId"] != snapshot_id:
+            return False
+        expiry = datetime.fromisoformat(last["expiresAt"].replace("Z", "+00:00"))
+        if expiry <= now + timedelta(minutes=5):
+            return False
+        if hashlib.sha256((inbox / "spacefinder.json").read_bytes()).hexdigest() != last["packetDigest"]:
+            return False
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return False
+    try:
+        head = json.loads((inbox.parent / "spacefinder.head.json").read_bytes())
+        return not (head["state"] == "ready" and head["receipt"]["snapshot_id"] == snapshot_id
+                    and head["receipt"]["observed_at"] == last["observedAt"])
+    except (OSError, KeyError, TypeError, ValueError):
+        return True
+
+
 def refresh(home):
     config = json.loads((home / "publisher.json").read_bytes())
     inbox = Path(config["inbox"])
@@ -200,6 +221,8 @@ def refresh(home):
             raise ValueError("Inconsistent inventory")
         body = snapshot(permit, indexed, generation, completed)
         binding = body["binding"]
+        if pending(home, inbox, binding["snapshotId"], now):
+            return len(indexed)
         payload = dict(body, protocol="context-rdf.delivery.v1", producer=SOURCE, state="ready",
                        eligible=len(indexed), complete=True, observedAt=utc(now),
                        expiresAt=utc(now+timedelta(minutes=15)), **{k: binding[k] for k in
@@ -218,7 +241,9 @@ def refresh(home):
             raise ValueError("Superseded")
         active()
         save(inbox / "spacefinder.json", packet)
-        save(home / "status.json", {k: payload[k] for k in ("generation","snapshotId","eligible","observedAt","expiresAt")})
+        status = {k: payload[k] for k in ("generation", "snapshotId", "eligible", "observedAt", "expiresAt")}
+        status["packetDigest"] = hashlib.sha256(encode(packet) + b"\n").hexdigest()
+        save(home / "status.json", status)
         return len(records)
 
 
