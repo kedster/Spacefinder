@@ -14,7 +14,16 @@ python native/spacefinder.py
 
 This opened the Spacefinder window and exited with code 0 when closed. It produced no terminal output. The launch check used a temporary user profile.
 
-Select **Targets** before **Scan / Rescan**. In an existing index, **ISO files in this folder** narrows results to the current treemap folder and its descendants. Changing this filter does not rescan the folder.
+Select **Targets** before **Scan / Rescan**. Choose **ISO** and any other file types to include their combined results in the current folder and its descendants. Toggle them off to clear the selection without rescanning.
+
+## Desktop review and export
+
+- **E-book Review** opens the current index. **View → Open saved review** opens a separate review database. See [PDF analysis and local model settings](docs/ebook-extension-registry.md).
+- **Reports → Document metadata** inspects selected Office and OpenDocument packages. Save an unmapped-field review queue or export local RDF. Suggestions from local Ollama stay separate from verified mappings.
+- **Sources → Export and replay** lists the current index and its enrolled Context sources. **Add index** includes another completed index. Choose rows and fields, then **Export full**. The destination contains private JSON Lines files and a local tracking database. **Export changes** uses the same destination, sources and fields. Keep the tracking database with the producer.
+- **Replay file** builds a separate replayed.sqlite beside the chosen file. Apply the full file before its changes in order. A copied bundle can be replayed under its original filename. Only open files from a trusted sender. A matching digest establishes file integrity alone.
+
+The local multi-index format is `spacefinder-local-bundle/1`. It includes all eligible values for the chosen fields and sources, including the selected columns of a relational view when enabled. Changes require proven record continuity. An older index without file identities can export a full snapshot immediately. After a new scan establishes identity records, start a new full export before using changes.
 
 The default native index is `~/.spacefinder/index.db`. Display preferences and saved searches live beside it in `<index>.settings.json` and `<index>.searches.db`. The thumbnail cache stays in `~/.spacefinder/thumbs` even in portable mode. Keep indexes, exports and credentials outside the checkout.
 
@@ -102,7 +111,7 @@ options:
 
 ## Share reviewed inventory names
 
-**Enrollment alone grants no export permission.** The existing `export-rdf` command writes active catalog observations, which can include private paths and values. The separate [Name-only producer](context/evidence_transfer.py) is a local Python API. It writes JSON Lines and never sends the file to a receiver.
+**Enrollment alone grants no export permission.** The existing `export-rdf` command writes active catalog observations, which can include private paths and values. For the [V1 contract](docs/contracts/spacefinder-evidence-transfer.v1.md), select one metadata-only Context folder in **Sources → Export and replay → Name-only V1**. Review the names, recipient, purpose and duration. The [Name-only producer](context/evidence_transfer.py) writes JSON Lines beside the catalog and never sends the file to a receiver.
 
 1. Use a completed, current Context Sources folder inventory with body extraction off. Older catalogs need a successful authorized refresh to record coverage and identities.
 2. Call [`reviewable`](context/transfer_registry.py) and choose the exact record IDs and names the owner approves. `approve` binds that selection to the source, recipient, purpose and expiry. A renamed record with proven continuity needs `confirm_changes`. Additional records need a new grant.
@@ -177,6 +186,7 @@ The desktop app and the temporary example need no SpaceFinder-specific variables
 | `SPACEFINDER_MYSQL_<ALIAS>` | JSON connection settings for an enrolled MySQL view. Use the [example shape](config/context-mysql.example.json) with private values. | No connection settings. The driver uses port 3306 if omitted. | Only for refresh of that MySQL alias |
 | `SPACEFINDER_FFPROBE` | Absolute local path to the context video metadata probe, named `ffprobe.exe` on Windows or `ffprobe` elsewhere. | Searches absolute local `PATH` entries, excluding the current directory. | No, if the probe is discoverable |
 | `SPACEFINDER_TESSDATA` | Directory containing `eng.traineddata` for PDF pages and images embedded in Word documents. | `context/tessdata` beside the engine | No, if the data is in the default directory |
+| `SPACEFINDER_PDF_LIBRARIES` | Absolute directory for e-book PDF reader libraries | The launcher's adjacent reader directory or Python environment | No |
 
 MySQL aliases begin with an uppercase letter and allow up to 40 uppercase letters, digits or underscores. The JSON requires `host`, `database`, `user` and `password`. The `port` and `ssl_ca` keys are optional. Use a read-only account with access to the selected view.
 
@@ -250,6 +260,6 @@ python tools/scratch_restore.py native/spacefinder.py
 
 </details>
 
-The recovery drill covers the native index only. The [transfer tests](context/test_evidence_transfer.py) apply a removal and a name change to a previous snapshot, then compare the result with a clean rebuild. Incremental replay runs only in tests. The producer publishes full snapshots only. These checks do not establish live source coverage, freshness or installation.
+The recovery drill covers the native index. The [V1 tests](context/test_evidence_transfer.py) verify full snapshots. The [local bundle tests](context/test_index_bundle.py) compare incremental replay with a clean rebuild. These checks do not establish live source coverage or freshness.
 
 See [disaster recovery](docs/disaster-recovery.md) and [source scope](docs/source-scope.md).
