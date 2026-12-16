@@ -51,6 +51,8 @@ if WINDOWS:
     close_handle = api(kernel, "CloseHandle", w.BOOL, w.HANDLE)
     execute = api(shell, "ShellExecuteW", w.HINSTANCE, w.HWND, w.LPCWSTR, w.LPCWSTR,
                   w.LPCWSTR, w.LPCWSTR, ctypes.c_int)
+    object_properties = api(shell, "SHObjectProperties", w.BOOL, w.HWND, w.DWORD, w.LPCWSTR, w.LPCWSTR)
+    SHOP_FILEPATH = 0x00000002
 
     class RecycleInfo(ctypes.Structure):
         _fields_ = [("size", w.DWORD), ("bytes", ctypes.c_int64), ("items", ctypes.c_int64)]
@@ -401,6 +403,11 @@ def shell_action(path, action):
     if WINDOWS:
         if action == "reveal":
             subprocess.Popen(["explorer.exe", "/select,", path])
+        elif action == "properties":
+            # Properties is a shell context-menu action, not a registered
+            # application verb for all file types.
+            if not object_properties(None, SHOP_FILEPATH, os.path.abspath(path), None):
+                raise OSError("Windows could not open the Properties dialog.")
         else:
             result = execute(None, action, path, None, None, 1)
             if not result or result <= 32:
