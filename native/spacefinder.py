@@ -329,7 +329,7 @@ class App(DesktopTools, tk.Tk):
             n = self.db.execute("SELECT file_count FROM dirs WHERE id=?", (top[0],)).fetchone()[0]
         else:
             n = self.db.execute("SELECT COUNT(*) FROM files").fetchone()[0]
-        summary = f"{n:,} files • {display_date(row[1])[:16]}"
+        summary = self._index_stamp(row[1], skipped) + f" • {n:,} files"
         if skipped or links:
             summary += f" • {skipped:,} unreadable, {links:,} links skipped"
         if backends:
@@ -376,12 +376,32 @@ class App(DesktopTools, tk.Tk):
         self._t0 = time.time()
         self._poll(focus, before)
 
+    @staticmethod
+    def _index_stamp(scanned, skipped):
+        label = "Partial index" if skipped else "Last refresh"
+        return f"{label}: {display_date(scanned)}"
+
+    def _retained_index(self):
+        if not has_index(self.db):
+            return "No previous index"
+        scanned = self.db.execute("SELECT scanned FROM meta").fetchone()[0]
+        return self._index_stamp(scanned, scan_details(self.db)[1])
+
+    def _show_progress(self, s):
+        if s.cancel:
+            state = "Canceling"
+        elif s.paused:
+            state = "Paused" if s.waiting.is_set() else "Pausing"
+        else:
+            state = "Updating" if s.journal_only else "Scanning"
+        self.status.set(f"{state} • {s.files:,} files • {s.dirs:,} folders • "
+                        f"{s.skipped:,} unreadable • {s.links:,} links skipped • {time.time() - self._t0:.0f}s")
+
     def _poll(self, focus=None, before=None):
         s = self.scanner
-        if not s.journal_only or s.dirs:
-            state = "Paused" if s.paused else "Canceling" if s.cancel else "Updating" if s.journal_only else "Scanning"
-            self.status.set(f"{state} • {s.files:,} files • {s.dirs:,} folders • {time.time() - self._t0:.0f}s")
         if not s.done:
+            if not s.journal_only or s.dirs or s.paused or s.cancel:
+                self._show_progress(s)
             self.after(200, self._poll, focus, before)
             return
         self.scanner = None
@@ -391,18 +411,21 @@ class App(DesktopTools, tk.Tk):
         if s.error:
             if s.journal_only:
                 self.follow_journal.set(False)
-                self.status.set("Live NTFS updates stopped.")
+                self.status.set("Live NTFS updates stopped • " + self._retained_index())
                 messagebox.showerror("Live NTFS updates", str(s.error), parent=self)
             else:
-                self.status.set("Scan failed")
+                self.status.set(f"Scan failed • {s.skipped:,} unreadable • {self._retained_index()}")
                 messagebox.showerror("Spacefinder", str(s.error))
         elif s.cancelled:
-            self.status.set("Live NTFS updates stopped." if s.journal_only else "Scan canceled")
+            label = "Live NTFS updates stopped" if s.journal_only else "Scan canceled"
+            self.status.set(label + " • " + self._retained_index())
         elif s.journal_only:
             if s.dirs:
                 current_focus = self._dir_path(self.stack[-1][0]) if self.stack else None
                 self.load_index(restore_settings=False, focus_path=current_focus,
                                 preserve_zoom=bool(current_focus) or not focus)
+            elif self.status.get().startswith(("Pausing", "Paused", "Updating")):
+                self.status.set("Live NTFS updates idle • " + self._retained_index())
         else:
             self.load_index(focus_path=focus)
             if s.warnings and s.backend == "mft":
@@ -420,6 +443,7 @@ class App(DesktopTools, tk.Tk):
             else:
                 self.scanner.pause()
             self.pause_btn.configure(text="Resume" if self.scanner.paused else "Pause")
+            self._show_progress(self.scanner)
 
     def cancel_scan(self):
         if self.scanner and not self.scanner.done:
@@ -427,6 +451,8 @@ class App(DesktopTools, tk.Tk):
                 self.follow_journal.set(False)
             self.scanner.stop()
             self.pause_btn.state(["disabled"])
+            self.cancel_btn.state(["disabled"])
+            self._show_progress(self.scanner)
 
     def close(self):
         self.cancel_scan()

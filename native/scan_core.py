@@ -201,6 +201,7 @@ class Scanner:
         self.error = None
         self._gate = threading.Event()
         self._gate.set()
+        self.waiting = threading.Event()
 
     @property
     def paused(self):
@@ -217,10 +218,17 @@ class Scanner:
         self.resume()
 
     def checkpoint(self):
-        while not self.cancel:
-            if self._gate.is_set() or self._gate.wait(0.1):
-                return
-        raise ScanCancelled
+        if not self._gate.is_set() and not self.cancel:
+            self.waiting.set()
+            try:
+                while not self.cancel and not self._gate.wait(0.1):
+                    pass
+            finally:
+                self.waiting.clear()
+        # stop() also wakes a paused worker. Check again before permitting
+        # the final checkpoint to return to the transaction's commit.
+        if self.cancel:
+            raise ScanCancelled
 
     def run(self):
         try:
@@ -248,7 +256,11 @@ class Scanner:
             db.execute("PRAGMA temp_store=FILE")
             db.execute("BEGIN IMMEDIATE")
             validate_index(db)
-            previous = db.execute("SELECT config, backends FROM scan_info").fetchone() if is_current(db) else None
+            previous = db.execute("SELECT config, backends, skipped FROM scan_info").fetchone() if is_current(db) else None
+            # A fresh rebuild drops the old tables inside this transaction.
+            # Remember whether rollback can preserve a complete or legacy index.
+            protect_index = previous[2] == 0 if previous else bool(db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone())
             reuse = self.incremental and previous and previous[0] == config
             fresh_build = not reuse
             if self.changed and not reuse:
@@ -335,6 +347,10 @@ class Scanner:
                 if marker:
                     self._save_checkpoint(db, base, marker)
 
+            if self.skipped and protect_index:
+                self.checkpoint()
+                raise OSError(f"Scan incomplete. {self.skipped:,} unreadable entries. "
+                              "The previous index was kept. Check access and retry.")
             if fresh_build:
                 for statement in SCHEMA:
                     if statement.startswith("CREATE INDEX "):
@@ -451,7 +467,9 @@ class Scanner:
                 size = count = skipped = links = observed = 0
                 batch = []
                 try:
-                    if info and (not stat.S_ISDIR(info.st_mode) or skip_link(info)):
+                    if info is None:
+                        skipped += 1
+                    elif not stat.S_ISDIR(info.st_mode) or skip_link(info):
                         links += 1
                     else:
                         for entry in entries(folder, reference):
