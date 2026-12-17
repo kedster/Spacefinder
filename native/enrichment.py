@@ -7,6 +7,7 @@ from pathlib import Path
 import queue
 import re
 import sqlite3
+import session_store
 import threading
 import time
 
@@ -298,14 +299,13 @@ class Enricher(threading.Thread):
         return warm
 
     def _work(self):
-        exists = lib.library_path(self.index).is_file()
+        exists = session_store.exists(lib.library_path(self.index))
         with lib.library(self.index) if exists else nullcontext() as old:
             warm = self._prefetch(old)
         self.ready.wait()
         if self.stop.is_set():
             return
-        uri = Path(self.index).as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True)) as source, lib.library(self.index) as db:
+        with closing(session_store.connect(self.index, mode="ro")) as source, lib.library(self.index) as db:
             source.execute("PRAGMA trusted_schema=OFF")
             source.set_progress_handler(self.stop.is_set, 1000)
             source.execute("BEGIN")

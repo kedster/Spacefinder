@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import session_store
 import stat
 import threading
 import time
@@ -49,6 +50,8 @@ SCHEMA = (
 
 def connect(path=None):
     path = os.path.abspath(path or DB_PATH)
+    if session_store.private(path):
+        return session_store.connect(path, timeout=15)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     db = sqlite3.connect(path, timeout=15)
     try:
@@ -166,6 +169,8 @@ def normpath(path):
 
 def index_artifacts(path):
     path = normpath(path)
+    if session_store.private(path):
+        return index_artifacts(DB_PATH)
     suffixes = ("", "-wal", "-shm", "-journal", ".previous", ".scheduled", ".watch.jsonl", ".settings.json")
     search_suffixes = tuple(SEARCH_STORE_SUFFIX + suffix for suffix in ("", "-journal", "-wal", "-shm"))
     review_suffixes = tuple(".media.sqlite" + suffix for suffix in ("", "-journal", "-wal", "-shm"))
@@ -297,7 +302,8 @@ class Scanner:
                 self._validate_root(path)
         config = json.dumps({"roots": self.roots, "filters": self.filters.to_dict(), "backend": self.backend})
         with closing(connect(self.db_path)) as db, db:
-            db.execute("PRAGMA temp_store=FILE")
+            if not session_store.private(self.db_path):
+                db.execute("PRAGMA temp_store=FILE")
             db.execute("BEGIN IMMEDIATE")
             validate_index(db)
             previous = db.execute("SELECT config, backends, skipped FROM scan_info").fetchone() if is_current(db) else None

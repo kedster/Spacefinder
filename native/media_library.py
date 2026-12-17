@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import session_store
 import time
 import uuid
 
@@ -52,10 +53,10 @@ def library_path(index):
 @contextmanager
 def library(index):
     path = library_path(index).absolute()
-    if (excluded(path) or path.is_symlink() or path.resolve() != path
+    if not session_store.private(path) and (excluded(path) or path.is_symlink() or path.resolve() != path
             or (path.exists() and path.stat().st_nlink != 1)):
         raise ReviewError("The review store must be a regular, private database beside the index.")
-    with closing(sqlite3.connect(path, timeout=3)) as db:
+    with closing(session_store.connect(path, timeout=3)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA secure_delete=ON")
         if db.execute("PRAGMA application_id").fetchone()[0] != APP_ID:
@@ -139,7 +140,7 @@ class Selection:
         """Selection without the main window's 1,000-row rendering limit."""
         path = Path(self.index).absolute()
         protected = {normalized(p) for p in index_artifacts(path)}
-        with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True)) as source:
+        with closing(session_store.connect(path, mode="ro")) as source:
             source.execute("PRAGMA trusted_schema=OFF")
             source.execute("PRAGMA query_only=ON")
             source.set_progress_handler(cancel.is_set, 1000)
@@ -239,7 +240,7 @@ def analyze(index, selection, target, models, content, cancel, progress):
     votes = {"match": 0, "no_match": 0, "uncertain": 0}
     # Freeze the selection before inference. Release the main index read transaction
     # instead of holding it open while local models work through a large search.
-    with library(index) as db, closing(sqlite3.connect("")) as work:
+    with library(index) as db, closing(sqlite3.connect(":memory:" if session_store.private(index) else "")) as work:
         work.execute("CREATE TABLE batch(item TEXT)")
         for i, row in enumerate(chosen(selection, db, cancel), 1):
             work.execute("INSERT INTO batch VALUES (?)", (json.dumps(row),))
@@ -320,7 +321,7 @@ def duplicate_preview(index, rows, plan, cancel, progress):
             songs[song][key] = item
 
     progress("Finding same-size files, matching names and song credits…")
-    with library(index) as db, closing(sqlite3.connect(Path(index).absolute().as_uri()+"?mode=ro", uri=True)) as source:
+    with library(index) as db, closing(session_store.connect(index, mode="ro")) as source:
         source.execute("PRAGMA trusted_schema=OFF")
         source.set_progress_handler(cancel.is_set, 10000)
         source.execute("CREATE TEMP TABLE wanted(size INTEGER, name TEXT)")

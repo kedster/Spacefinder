@@ -2,6 +2,7 @@
 import json
 import os
 import sqlite3
+import session_store
 from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
@@ -36,12 +37,16 @@ def _settings(folder):
 
 
 def approved_stock(review):
+    if session_store.private(review):
+        return Path(review).with_name("index.db")
     value = _settings(Path(review).parent).get('stock')
     return Path(value) if isinstance(value, str) and Path(value).is_absolute() else None
 
 
 def latest_review(review):
     review = Path(review)
+    if session_store.private(review):
+        return review
     folder = review.parent
     latest = _settings(folder).get('latest')
     if isinstance(latest, str) and latest.startswith('analysis-review-') and Path(latest).name == latest and latest.endswith('.sqlite'):
@@ -64,6 +69,8 @@ def analysis_is_due(review):
 
 def current_review(stock):
     """Open the current completed generation without opening any originals."""
+    if session_store.private(stock):
+        return _private_review(Path(stock), probe=False)
     stock = Path(stock).resolve(strict=True)
     folder = stock.with_name(stock.name + ".books")
     folder.mkdir(exist_ok=True)
@@ -82,8 +89,22 @@ def current_review(stock):
     return initial
 
 
+def _private_review(stock, **options):
+    with closing(session_store.connect(stock.with_name("books.db"))) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS latest(name TEXT)")
+        saved = db.execute("SELECT name FROM latest").fetchone()
+        previous = stock.with_name(saved[0]) if saved else None
+        review = stock.with_name(uuid4().hex + ".sqlite")
+        create_review_index(stock, review, previous_review=previous, **options)
+        db.execute("DELETE FROM latest")
+        db.execute("INSERT INTO latest VALUES(?)", (review.name,))
+        return review
+
+
 def analyze_review(review, *, stock=None, pdf_libraries=None, probe=True):
     """Create a new sibling review; carry forward the latest approved review state."""
+    if session_store.private(review):
+        return _private_review(approved_stock(review), pdf_libraries=pdf_libraries, probe=probe)
     review = Path(review).resolve(strict=True)
     folder = review.parent
     previous = latest_review(review)

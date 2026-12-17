@@ -8,6 +8,7 @@ import sys
 
 from ebook_classify import pdf_reading_shelf, worker
 import sqlite3
+import session_store
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -157,10 +158,14 @@ def _prior_review(path):
     if not path:
         return {}, {}
     try:
-        path = Path(path).resolve(strict=True)
-        if any(name.endswith("-wal") and size > 0 for name, size, _ in _database_state(path)):
-            return {}, {}
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        if session_store.private(path):
+            source = session_store.connect(path, mode="ro")
+        else:
+            path = Path(path).resolve(strict=True)
+            if any(name.endswith("-wal") and size > 0 for name, size, _ in _database_state(path)):
+                return {}, {}
+            source = sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)
+        with closing(source) as db:
             rows = db.execute("SELECT d.path,c.bytes,c.modified,d.decision,d.reason,d.decided_at FROM owner_decisions d JOIN candidates c USING(path)")
             owners = {row[0]: row[1:] for row in rows}
             try:
@@ -175,20 +180,26 @@ def _prior_review(path):
 def create_review_index(stock, destination, *, previous_review=None, pdf_libraries=None, probe=True):
     """Project a completed stock index; optionally reuse decisions and metadata from a previous review."""
     owners, cache = _prior_review(previous_review)
-    stock, destination = Path(stock).resolve(strict=True), Path(destination).resolve()
-    verified = _verified_shelf_records(destination.with_name("reading-shelf-verified.json")) if probe else {}
+    private = session_store.private(stock)
+    if private != session_store.private(destination):
+        raise ValueError("Review storage must stay in this session.")
+    stock, destination = Path(stock), Path(destination)
+    if not private:
+        stock, destination = stock.resolve(strict=True), destination.resolve()
+    verified = _verified_shelf_records(destination.with_name("reading-shelf-verified.json")) if probe and not private else {}
     filtered = sorted(ext for ext, rule in REGISTRY.items() if rule.route in VIEWS)
     counts = dict.fromkeys(VIEWS, 0)
-    with closing(sqlite3.connect(stock.as_uri() + '?mode=ro', uri=True)) as source:
+    with closing(session_store.connect(stock, mode="ro")) as source:
         source.execute('PRAGMA query_only=1')
         source.execute('PRAGMA trusted_schema=OFF')
         source.execute('BEGIN')
         _, scanned = source.execute('SELECT root, scanned FROM meta').fetchone()
         cfg, skipped, links = source.execute('SELECT config, skipped, links FROM scan_info').fetchone()
         # Exclusive reservation: never overwrite a stock index or previous review decisions.
-        destination.touch(exist_ok=False)
+        if not private:
+            destination.touch(exist_ok=False)
         try:
-            with closing(sqlite3.connect(destination)) as db, db:
+            with closing(session_store.connect(destination)) as db, db:
                 db.execute('PRAGMA foreign_keys=ON')
                 db.executescript("""
                     CREATE TABLE extension_registry(version INTEGER NOT NULL, extension TEXT PRIMARY KEY,
@@ -271,7 +282,8 @@ def create_review_index(stock, destination, *, previous_review=None, pdf_librari
                 if db.execute('PRAGMA integrity_check').fetchone() != ('ok',):
                     raise RuntimeError('Review index integrity check failed')
         except Exception:
-            destination.unlink(missing_ok=True)
+            if not private:
+                destination.unlink(missing_ok=True)
             raise
     return counts
 

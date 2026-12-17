@@ -3,6 +3,7 @@ import json
 import os
 import queue
 import sqlite3
+import session_store
 import threading
 import time
 from contextlib import closing, contextmanager
@@ -29,8 +30,8 @@ class SearchWorker(threading.Thread):
 
     def run(self):
         try:
-            uri = Path(self.index_path).absolute().as_uri() + "?mode=ro"
-            with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
+            with closing(session_store.connect(self.index_path, mode="ro", timeout=0.25)) as db:
+                db.execute("PRAGMA query_only=ON")
                 # Also interrupt queries that scan many rows before a match.
                 db.set_progress_handler(self.cancelled.is_set, 500)
                 db.execute("BEGIN")
@@ -99,13 +100,13 @@ class SearchStore:
 
     @contextmanager
     def _connection(self):
-        with closing(sqlite3.connect(self.path, timeout=2)) as db, db:
+        with closing(session_store.connect(self.path, timeout=2)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS recent (id INTEGER PRIMARY KEY, criteria TEXT NOT NULL UNIQUE)")
             db.execute("CREATE TABLE IF NOT EXISTS saved (key TEXT PRIMARY KEY, name TEXT NOT NULL, criteria TEXT NOT NULL)")
             yield db
 
     def recent(self):
-        if not os.path.exists(self.path):
+        if not session_store.exists(self.path):
             return []
         with self._connection() as db:
             return [SearchCriteria.from_json(criteria) for (criteria,) in
@@ -120,12 +121,12 @@ class SearchStore:
                        (HISTORY_LIMIT,))
 
     def clear_history(self):
-        if os.path.exists(self.path):
+        if session_store.exists(self.path):
             with self._connection() as db:
                 db.execute("DELETE FROM recent")
 
     def saved(self):
-        if not os.path.exists(self.path):
+        if not session_store.exists(self.path):
             return []
         with self._connection() as db:
             return [(name, SearchCriteria.from_json(criteria)) for name, criteria in
@@ -142,6 +143,6 @@ class SearchStore:
             return result.rowcount == 1
 
     def remove(self, name):
-        if os.path.exists(self.path):
+        if session_store.exists(self.path):
             with self._connection() as db:
                 db.execute("DELETE FROM saved WHERE key=?", (name.casefold(),))

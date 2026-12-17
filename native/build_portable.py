@@ -7,7 +7,7 @@ import zipapp
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-MODULES = ("spacefinder", "features", "scan_core", "windows_disk", "reports", "commands",
+MODULES = ("spacefinder", "features", "scan_core", "session_store", "windows_disk", "reports", "commands",
            "desktop_tools", "scheduling", "searches", "file_operations", "ebook_review",
            "ebook_classify", "review_analysis", "pdf_page_metadata", "extension_registry",
            "media_library", "media_models", "media_move", "media_reindex", "review_panel",

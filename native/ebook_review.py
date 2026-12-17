@@ -3,6 +3,7 @@ import argparse
 import csv
 import json
 import sqlite3
+import session_store
 import tkinter as tk
 import threading
 from queue import Queue, Empty
@@ -23,9 +24,9 @@ PAGE_SIZE = 150
 
 class ReviewStore:
     def __init__(self, path):
-        path = Path(path).resolve(strict=True)
+        path = Path(path) if session_store.private(path) else Path(path).resolve(strict=True)
         self.path = path
-        self.db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=3)
+        self.db = session_store.connect(path, mode="rw", timeout=3)
         self.db.row_factory = sqlite3.Row
         try:
             self.db.execute("PRAGMA trusted_schema=OFF")
@@ -306,7 +307,7 @@ class ReviewPane(ttk.Frame):
         if self.busy:
             return
         stock = approved_stock(self.store.path)
-        if stock is None or not stock.is_file():
+        if stock is None or not session_store.exists(stock):
             if quiet:
                 return
             stock = filedialog.askopenfilename(parent=self, title="Choose the completed SpaceFinder scan once",
@@ -412,7 +413,7 @@ def show_review(parent, filename=None, *, automatic=True):
         messagebox.showerror("Unable to open review",str(exc),parent=parent)
         return None
     window=tk.Toplevel(parent)
-    window.title("SpaceFinder E-book Review")
+    window.title(("Private · " if session_store.private(filename) else "") + "SpaceFinder E-book Review")
     window.geometry("1120x645")
     window.minsize(800,460)
     try: pane=ReviewPane(window,store)
