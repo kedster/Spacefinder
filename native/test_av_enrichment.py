@@ -104,6 +104,14 @@ class AVTests(unittest.TestCase):
         self.assertIn("more bytes", shortened["note"])
         self.assertNotIn("duration", read(raw[:14]))
 
+        body = b"WAVE" + fmt + chunk(b"data", bytes(8000)) + info
+        wrong = b"RIFF" + struct.pack("<I", len(body) + 8) + body
+        self.assertEqual(read(wrong)["title"], "Demo")
+        self.assertEqual(read(wrong)["duration"], .5)
+        self.assertNotIn("duration", read(wrong[:-8]))
+        damaged = wrong.replace(b"data" + struct.pack("<I", 8000), b"data" + struct.pack("<I", 9000))
+        self.assertNotIn("duration", read(damaged))
+
     def test_flac_comments_and_sample_count(self):
         fields = ["TITLE=Sunrise", "ARTIST=Band", "ALBUMARTIST=Collective", "GENRE=Folk", "DATE=2005",
                   "TRACKNUMBER=8", "DISCNUMBER=1", "KEYWORDS=quiet,folk;Acoustic"]
