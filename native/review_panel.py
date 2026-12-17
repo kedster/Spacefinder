@@ -67,6 +67,22 @@ def write(widget, value):
     widget.yview_moveto(0)
 
 
+def coverage(info):
+    required = enrichment.REQUIRED[info["route"]].split()
+    gaps = enrichment.missing(info["route"], info["fields"], info["tags"], info["cover"])
+    count = len(required) - len(gaps)
+    return count, len(required), gaps
+
+
+def depth_label(info):
+    if not info:
+        return "Not processed"
+    if info["state"] == "Unavailable":
+        return "Unavailable"
+    count, total, _ = coverage(info)
+    return f"{count*100//total}% {info['state']}"
+
+
 def list_window(owner, title, summary, fetch, render):
     dialog = tk.Toplevel(owner)
     dialog.title(title)
@@ -138,7 +154,7 @@ class ReviewPanel(tk.Toplevel):
         bar = self.line(body)
         self.route = self.combo(bar, lib.ROUTES)
         self.choice = self.combo(bar, ("All decisions", *lib.DECISIONS))
-        self.depth = self.combo(bar, ("Any depth", "Full", "Partial", "Unavailable", "Not processed"))
+        self.depth = self.combo(bar, ("Any depth", "Full", "Partial", "Unavailable", "Not processed", "Measured MP3"))
         self.depth.configure(width=14)
         ttk.Label(bar, text="Tag filter").pack(side="left")
         self.tag_filter = ttk.Entry(bar, width=15)
@@ -483,7 +499,7 @@ class ReviewPanel(tk.Toplevel):
                 key = str(i)
                 self.rows[key] = row, data
                 info = self.metadata.get(row.path)
-                depth = info["state"] if info else "Not processed"
+                depth = depth_label(info)
                 verdicts = {"Unavailable" if a["evidence"] == "unavailable"
                             else a["verdict"].replace("_", " ").capitalize() for a in answers}
                 ai = "Mixed" if len(verdicts)>1 else next(iter(verdicts), "Not run")
@@ -526,12 +542,16 @@ class ReviewPanel(tk.Toplevel):
         info = self.metadata.get(row.path)
         if info:
             fields = info["fields"]
-            lacks = enrichment.missing(info["route"], fields, info["tags"], info["cover"])
-            lines.append(f"{info['route']} · {info['state']} · Pass {info['lap']}\n" +
+            count, total, lacks = coverage(info)
+            lines.append(f"{info['route']} · {depth_label(info)} · {count}/{total} required fields · Pass {info['lap']}\n" +
                          ("Missing " + ", ".join(lacks) if lacks else "All required fields present."))
+            if fields.get("duration_source"):
+                seconds = round(fields["duration"])
+                lines.append(f"Duration · {seconds//60}:{seconds%60:02d} · {fields['duration_source']}")
             lines.append("Extracted tags · " + (info["tags"] or "None"))
             lines.extend(f"{key.replace('_', ' ').title()} · {value}" for key, value in fields.items()
-                         if key not in ("tags", "excerpt"))
+                         if key not in ("tags", "excerpt", "duration_source")
+                         and not (key == "duration" and fields.get("duration_source")))
         elif row.extension in enrichment.ROUTES:
             lines.append(f"Select {self.enrich_button['text']} to read embedded metadata.")
         if not answers:

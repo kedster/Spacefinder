@@ -94,9 +94,12 @@ class ScanAndTag(unittest.TestCase):
         job.run()
         self.assertEqual(job.coverage["Full"], 5)
         self.assertEqual(job.coverage["Partial"], 0)
+        self.assertEqual(set(self.tracks(completion="Measured MP3")), set(partial))
+        from review_panel import depth_label
         with lib.library(self.index) as db:
             for row in partial:
                 meta = lib.enrichment(db, row)
+                self.assertEqual(depth_label(meta), "100% Full")
                 i = int(Path(row.path).stem[-1])
                 self.assertAlmostEqual(meta["fields"]["duration"], (8100+i)*1152/44100)
                 self.assertIn("MP3 frames", meta["fields"]["duration_source"])

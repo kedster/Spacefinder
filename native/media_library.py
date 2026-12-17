@@ -168,7 +168,14 @@ class Selection:
                         continue
                 elif self.route not in ("All types", row.category):
                     continue
-                if self.completion != "Any depth":
+                if self.completion == "Measured MP3":
+                    if row.extension != "mp3":
+                        continue
+                    measured = db.execute("SELECT fields FROM enriched WHERE path=? AND size=? AND modified=?",
+                                          (normalized(row.path), row.size, row.modified)).fetchone()
+                    if not measured or not json.loads(measured[0]).get("duration_source"):
+                        continue
+                elif self.completion != "Any depth":
                     stage = db.execute("SELECT state FROM enriched WHERE path=? AND size=? AND modified=?",
                                        (normalized(row.path), row.size, row.modified)).fetchone()
                     if (stage[0] if stage else "Not processed") != self.completion:
