@@ -168,12 +168,13 @@ class Selection:
                         continue
                 elif self.route not in ("All types", row.category):
                     continue
-                if self.completion == "Measured MP3":
-                    if row.extension != "mp3":
+                if self.completion in ("Measured MP3", "Music lookups"):
+                    if self.completion == "Measured MP3" and row.extension != "mp3":
                         continue
+                    marker = "duration_source" if self.completion == "Measured MP3" else "catalog_note"
                     measured = db.execute("SELECT fields FROM enriched WHERE path=? AND size=? AND modified=?",
                                           (normalized(row.path), row.size, row.modified)).fetchone()
-                    if not measured or not json.loads(measured[0]).get("duration_source"):
+                    if not measured or not json.loads(measured[0]).get(marker):
                         continue
                 elif self.completion != "Any depth":
                     stage = db.execute("SELECT state FROM enriched WHERE path=? AND size=? AND modified=?",

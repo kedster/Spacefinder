@@ -14,6 +14,7 @@ import av_enrichment
 import book_enrichment
 import media_library as lib
 import media_models
+import music_catalog
 import visual_enrichment as visual
 from extension_registry import REGISTRY
 from reports import FileRow
@@ -67,6 +68,8 @@ def explain(selection, cancel, progress):
             gaps.update(missing(route, fields, tags, cover))
             if fields.get("note"):
                 notes[fields["note"]] += 1
+            if fields.get("catalog_note"):
+                notes[fields["catalog_note"]] += 1
     summary = (f"{sum(counts.values()):,} matches · Full {counts['Full']:,} · Partial {counts['Partial']:,} · "
                f"Unavailable {counts['Unavailable']:,} · Pending {counts['Pending']:,}")
     if counts["Unsupported"]:
@@ -81,6 +84,7 @@ def explain(selection, cancel, progress):
     if selection.route in ("Music", "Audio"):
         lines.append("Music needs " + ", ".join(REQUIRED["Music"].split()) + ". "
                      "For missing artwork, include cover.jpg or folder.png in the album scan. "
+                     "Select public songs and use Look up songs to check catalog previews. "
                      "Recordings and sound effects may have no track or album information.")
     return summary, lines
 
@@ -183,7 +187,8 @@ def finish_music(fields):
         if fields.get("track"):
             parts.append("Track " + str(fields["track"]))
         parts.extend(str(fields[k]) for k in ("date", "genre") if fields.get(k))
-        fields.update(description=" · ".join(parts), description_source="Summary of embedded fields")
+        source = "indexed and catalog" if fields.get("catalog_source") else "embedded"
+        fields.update(description=" · ".join(parts), description_source=f"Summary of {source} fields")
 
 
 def record(row, route, lap, fields):
@@ -217,12 +222,13 @@ def rows(source, extensions, selected=False):
 
 class Enricher(threading.Thread):
     """Warm up on incoming scan records. Commit only after successful inventory commit."""
-    def __init__(self, index, scanner=None, *, music_only=False, selection=None):
+    def __init__(self, index, scanner=None, *, music_only=False, selection=None, queries=None):
         super().__init__(daemon=True)
         self.index = str(Path(index).absolute())
         self.scanner = scanner
         self.music_only = music_only
         self.selection = selection
+        self.queries = dict(queries or {})
         self.folder_art = {}
         self.stop = threading.Event()
         self.ready = threading.Event()
@@ -356,6 +362,8 @@ class Enricher(threading.Thread):
 
     def summary(self, done=False):
         phase = ["", "1 · Embedded fields", "2 · Details and covers", "3 · Album art"][self.lap]
+        if self.lap == 3 and self.queries:
+            phase = "3 · Checking public catalogs and local audio"
         current, total = self.pass_progress
         if done:
             if not self.total:
@@ -411,11 +419,19 @@ class Enricher(threading.Thread):
                     existing["cover"] = old["cover"]
                 fields = {**existing, **fields}
         else:
-            if not previous or previous[2] or previous[0] == "Unavailable":
+            if not previous or previous[0] == "Unavailable":
                 return
-            fields = lib.enrichment(db, row)["fields"]
-            if not self.album_cover(source, row, fields):
+            query = self.queries.get(row)
+            if previous[2] and not query:
                 return
+            old = lib.enrichment(db, row)
+            fields = old["fields"]
+            if old["cover"]:
+                fields["cover"] = old["cover"]
+            elif not self.album_cover(source, row, fields) and not query:
+                return
+            if query and missing(route, fields, old["tags"], fields.get("cover")):
+                music_catalog.lookup(row, fields, query, self.protected, self.stop)
             self.partial -= 1
         entry = record(row, route, self.lap, fields)
         if entry[6] == "Full":

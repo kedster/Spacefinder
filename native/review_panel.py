@@ -11,6 +11,7 @@ from tkinter import filedialog, messagebox, ttk
 from features import human
 import media_library as lib
 import media_models
+import music_catalog
 import enrichment
 
 
@@ -154,7 +155,8 @@ class ReviewPanel(tk.Toplevel):
         bar = self.line(body)
         self.route = self.combo(bar, lib.ROUTES)
         self.choice = self.combo(bar, ("All decisions", *lib.DECISIONS))
-        self.depth = self.combo(bar, ("Any depth", "Full", "Partial", "Unavailable", "Not processed", "Measured MP3"))
+        self.depth = self.combo(bar, ("Any depth", "Full", "Partial", "Unavailable", "Not processed",
+                                      "Measured MP3", "Music lookups"))
         self.depth.configure(width=14)
         ttk.Label(bar, text="Tag filter").pack(side="left")
         self.tag_filter = ttk.Entry(bar, width=15)
@@ -167,6 +169,7 @@ class ReviewPanel(tk.Toplevel):
         ttk.Label(tools, text="Metadata", font=("Segoe UI", 10, "bold")).pack(side="left")
         self.enrich_button = self.button(tools, "Enrich index", self.enrich)
         self.enrich_selection = self.button(tools, "Enrich selected", lambda: self.enrich(selected=True))
+        self.lookup_button = self.button(tools, "Look up songs…", self.lookup_songs)
         self.stop_metadata = ttk.Button(tools, text="Stop metadata", command=self.stop_enrich, state="disabled")
         self.stop_metadata.pack(side="left", padx=3)
         self.explain_button = self.button(tools, "Why incomplete?", self.explain)
@@ -410,7 +413,7 @@ class ReviewPanel(tk.Toplevel):
         active = bool(worker and worker.is_alive())
         self.stop_metadata.configure(state="normal" if active and not worker.stop.is_set() else "disabled")
         if self.idle:
-            for button in (self.enrich_button, self.enrich_selection):
+            for button in (self.enrich_button, self.enrich_selection, self.lookup_button):
                 button.configure(state="disabled" if active else "normal")
         if worker and (active or self.last_worker is not worker):
             self.last_worker = worker
@@ -444,6 +447,68 @@ class ReviewPanel(tk.Toplevel):
                             lambda i: lines[i:i+lib.PAGE+1], str)
         self.job("Checking saved fields across all matching pages…", enrichment.explain,
                  (self.scope_rows,), show)
+
+    def lookup_songs(self):
+        if not self.idle or not self.current():
+            return
+        if self.all_matches.get() or not self.tree.selection():
+            self.notice.configure(text="Highlight public songs on this page. Turn off Select all matches first.")
+            return
+        tracks = [self.rows[k][0] for k in self.tree.selection()]
+        tracks = [r for r in tracks if r.category == "Audio" and not r.system
+                  and (self.metadata.get(r.path) or {}).get("state") != "Full"]
+        if not tracks:
+            self.notice.configure(text="Select music that still has missing fields.")
+            return
+        dialog = tk.Toplevel(self)
+        dialog.title("Look up public songs")
+        dialog.transient(self)
+        ttk.Label(dialog, padding=10, wraplength=720, text=(
+            "Review the public artist and title for each song. Remove private names. "
+            "Deezer receives these searches. SpaceFinder compares previews locally. "
+            "For a live version you can supply an artist’s YouTube video ID instead. "
+            "Only that ID goes to YouTube. No files or paths are uploaded. "
+            "Matches fill gaps using a reference release and leave the originals alone."
+        )).pack(fill="x")
+        area = ttk.Frame(dialog)
+        area.pack(fill="both", expand=True)
+        canvas = tk.Canvas(area, width=750, height=min(380, 55+len(tracks)*36), highlightthickness=0)
+        scroll = ttk.Scrollbar(area, orient="vertical", command=canvas.yview)
+        scroll.pack(side="right", fill="y")
+        canvas.configure(yscrollcommand=scroll.set)
+        canvas.pack(fill="both", expand=True)
+        table = ttk.Frame(canvas)
+        canvas.create_window(0, 0, anchor="nw", window=table)
+        table.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        for col, label in enumerate(("Use", "Artist or credited artists", "Song and version", "Video ID (optional)")):
+            ttk.Label(table, text=label).grid(row=0, column=col, sticky="w", padx=5)
+        inputs = {}
+        for i, row in enumerate(tracks, 1):
+            fields = (self.metadata.get(row.path) or {}).get("fields", {})
+            enabled = tk.BooleanVar(dialog, True)
+            ttk.Checkbutton(table, variable=enabled).grid(row=i, column=0)
+            values = [tk.StringVar(dialog, x) for x in music_catalog.hint(row, fields)]
+            for col, value in enumerate(values, 1):
+                ttk.Entry(table, textvariable=value, width=18 if col == 3 else 30).grid(
+                    row=i, column=col, padx=5, pady=4)
+            inputs[row] = enabled, values
+
+        def start():
+            queries = {r: tuple(v.get().strip() for v in values)
+                       for r, (enabled, values) in inputs.items() if enabled.get()}
+            if not queries or not all(music_catalog.approved(q) for q in queries.values()):
+                messagebox.showwarning("Check public searches",
+                    "Choose songs and enter an artist and title or credited artist list. "
+                    "Use only an 11-character ID for videos. Remove paths and links.", parent=dialog)
+                return
+            dialog.destroy()
+            if self.current() and not (self.owner.enricher and self.owner.enricher.is_alive()):
+                self.owner.enrich_index(music_only=True, selection=tuple(queries), queries=queries)
+
+        footer = self.line(dialog)
+        ttk.Button(footer, text="Look up checked songs", command=start).pack(side="right", padx=8, pady=8)
+        ttk.Button(footer, text="Cancel", command=dialog.destroy).pack(side="right")
+        dialog.grab_set()
 
     def enrich(self, selected=False):
         if self.owner.enricher and self.owner.enricher.is_alive():

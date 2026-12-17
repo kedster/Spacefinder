@@ -11,7 +11,7 @@ MODULES = ("spacefinder", "features", "scan_core", "windows_disk", "reports", "c
            "desktop_tools", "scheduling", "searches", "file_operations", "ebook_review",
            "ebook_classify", "review_analysis", "pdf_page_metadata", "extension_registry",
            "media_library", "media_models", "media_move", "media_reindex", "review_panel",
-           "enrichment", "av_enrichment", "book_enrichment", "visual_enrichment")
+           "enrichment", "av_enrichment", "book_enrichment", "visual_enrichment", "music_catalog")
 CONTEXT_MODULES = ("context_catalog", "context_cli", "context_sources", "context_sources_gui",
                    "context_documents", "context_document_engine", "context_media",
                    "context_office", "context_video_frames")
