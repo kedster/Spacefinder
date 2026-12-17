@@ -215,6 +215,65 @@ class ScanAndTag(unittest.TestCase):
         self.assertEqual(len(self.tracks(tag="Sonic Test")), 1)
         self.assertEqual(self.tracks(completion="Not processed")[0].name, "other.mp3")
 
+    def test_catalog_approval_is_scoped_and_survives_offline_rescan(self):
+        import time
+        from spacefinder import App
+        from tkinter import ttk
+        art = self.picture()
+        for i in range(6):
+            (self.root/f"fixture-{i}.mp3").write_bytes(id3(4, (b"TIT2", b"\0Blue"),
+                (b"TPE1", b"\0Demo"), (b"TLEN", b"\x00120000")))
+
+        def match(row, fields, query, protected, stop):
+            self.assertEqual(query, ("Demo", "Blue", ""))
+            fields.update(album="Moon", date="2023", genre="Ambient", track="1",
+                          cover=art, catalog_source="fixture", catalog_note="verified")
+
+        with patch("music_catalog.lookup", side_effect=match) as lookup, \
+                patch("media_models.discover_models", return_value=[]):
+            self.assertEqual(self.scan().partial, 6)
+            lookup.assert_not_called()
+            app = App(self.index)
+            app.withdraw()
+            self.addCleanup(app.thumbs.pool.shutdown, wait=True)
+            self.addCleanup(app.close)
+            app.open_media_review(music=True)
+            pane = app._media_review
+
+            def wait():
+                end = time.monotonic()+10
+                while time.monotonic() < end:
+                    app.update()
+                    if pane.idle and pane.models_id is None and app._enrich_timer is None:
+                        return
+                    time.sleep(.02)
+                self.fail("Music lookup did not finish")
+
+            wait()
+            pane.tree.selection_set(pane.tree.get_children()[:5])
+            pane.lookup_button.invoke()
+            app.update()
+            dialog = pane.grab_current()
+            lookup.assert_not_called()
+            button = next(b for child in dialog.winfo_children() for b in child.winfo_children()
+                          if isinstance(b, ttk.Button) and b["text"] == "Look up checked songs")
+            button.invoke()
+            wait()
+            self.assertEqual(lookup.call_count, 5)
+            self.assertEqual(app.enricher.coverage["Full"], 5)
+            self.assertEqual(len(self.tracks(completion="Partial")), 1)
+            self.assertEqual(self.scan().cached, 5)
+            self.assertEqual(lookup.call_count, 5)
+            self.assertEqual(len(self.tracks(completion="Music lookups", tag="Ambient")), 5)
+            with lib.library(self.index) as db:
+                fields = lib.enrichment(db, self.tracks(completion="Full")[0])["fields"]
+                self.assertIn("Moon", fields["description"])
+                self.assertEqual(fields["description_source"], "Summary of indexed and catalog fields")
+                fields.pop("description_source")
+                fields["description"] = "Original comment"
+                enrichment.finish_music(fields)
+                self.assertEqual(fields["description"], "Original comment")
+
     def test_music_button_enriches_existing_index_and_shows_art(self):
         import time
         from spacefinder import App
