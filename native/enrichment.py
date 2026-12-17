@@ -125,8 +125,8 @@ def _movie_header(stream, size, raw):
     return raw
 
 
-def read(row, route, deep, protected):
-    """Bound input and check indexed identity before and after the read."""
+def read(row, route, deep, protected, cancel=None):
+    """Bound reader memory and check indexed identity before and after the read."""
     ext = row.extension
     if row.system or lib.excluded(row.path):
         return {"note": "Excluded file."}
@@ -151,7 +151,14 @@ def read(row, route, deep, protected):
             if deep and ext == "mp3" and row.size >= 128:
                 stream.seek(-128, 2)
                 tail = stream.read(128)
-        fields = reader.extract(row, raw, deep)
+            fields = reader.extract(row, raw, deep)
+            if (deep and ext == "mp3" and fields.get("codec") == "MP3"
+                    and not fields.get("duration") and len(raw) < row.size):
+                seconds = av_enrichment.measure_mp3(stream, raw, row.size, cancel)
+                if seconds:
+                    fields.update(duration=seconds, duration_source="Measured from complete MP3 frames")
+                else:
+                    fields.setdefault("note", "Could not verify a complete MP3 frame sequence. Duration unknown.")
         if tail.startswith(b"TAG"):
             for key, start, end in (("title", 3, 33), ("artist", 33, 63), ("album", 63, 93), ("date", 93, 97)):
                 value = tail[start:end].split(b"\0")[0].decode("latin1").strip()
@@ -394,7 +401,7 @@ class Enricher(threading.Thread):
             if fields is None:
                 fields = read(row, route, False, self.protected)
         elif self.lap == 2:
-            fields = read(row, route, True, self.protected)
+            fields = read(row, route, True, self.protected, self.stop)
             if previous:
                 old = lib.enrichment(db, row)
                 # A transient reader failure must not discard previously recovered fields.

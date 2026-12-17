@@ -124,6 +124,64 @@ def _id3(out, raw, deep):
     return end + (10 if v4 and raw[5] & 0x10 else 0)
 
 
+def _frame_duration(prefix, length, stream=None, cancel=None):
+    """Measure contiguous Layer III frames. The stream starts just after prefix."""
+    if len(prefix) < 4 or prefix[0] != 255 or prefix[1] & 0xe6 != 0xe2:
+        return None
+    version, rate = prefix[1] >> 3 & 3, prefix[2] >> 2 & 3
+    if version == 1 or rate == 3:
+        return None
+    frequency = (44100, 48000, 32000)[rate] // (1 if version == 3 else 2 if version == 2 else 4)
+    rates = ((0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
+             if version == 3 else (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160))
+    factor = 144000 if version == 3 else 72000
+    data = prefix
+    pos = frames = 0
+    while length:
+        if cancel is not None and frames % 256 == 0 and cancel.is_set():
+            return None
+        # Keep the current frame in memory across read boundaries. Even the
+        # largest standard Layer III frame is smaller than this lookahead.
+        if len(data) - pos < min(length, 2048):
+            if stream is None:
+                return None
+            leftover = bytes(data[pos:])
+            count = min(128 * 1024, length - len(leftover))
+            chunk = stream.read(count)
+            if len(chunk) != count:
+                return None
+            data, pos = leftover + chunk, 0
+        if length == 128 and data[pos:pos+3] == b"TAG":
+            break
+        if length < 4 or data[pos] != 255 or data[pos+1] & 0xfe != prefix[1] & 0xfe:
+            return None
+        b = data[pos+2]
+        if b >> 2 & 3 != rate or b >> 4 in (0, 15):
+            return None
+        size = factor * rates[b >> 4] // frequency + ((b >> 1) & 1)
+        if size > length:
+            return None
+        frames += 1
+        pos += size
+        length -= size
+    return frames * (1152 if version == 3 else 576) / frequency if frames else None
+
+
+def measure_mp3(stream, prefix, file_size, cancel=None):
+    """Continue a bounded metadata read using only the caller's verified handle."""
+    offset = 0
+    if prefix.startswith(b"ID3"):
+        if len(prefix) < 10 or prefix[3] not in (3, 4):
+            return None
+        offset = 10 + _synchsafe(prefix[6:10])
+        if prefix[3] == 4 and prefix[5] & 0x10:
+            offset += 10
+    if offset + 4 > len(prefix) or len(prefix) > file_size:
+        return None
+    stream.seek(len(prefix))
+    return _frame_duration(memoryview(prefix)[offset:], file_size-offset, stream, cancel)
+
+
 def _mpeg(out, data, complete):
     if len(data) < 4 or data[0] != 0xff or data[1] & 0xe6 != 0xe2:
         return
@@ -139,19 +197,9 @@ def _mpeg(out, data, complete):
     elif data[36:40] == b"VBRI":
         out["duration"] = _number(data, 50) * (1152 if version == 3 else 576) / frequency
     elif complete and "duration" not in out:
-        # Walk complete CBR/VBR frames only. A prefix cannot prove runtime.
-        rates = ((0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
-                 if version == 3 else (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160))
-        pos = frames = 0
-        while pos + 4 <= len(data) and frames < 50_000:
-            b = data[pos + 2]
-            if (data[pos] != 0xff or data[pos + 1] & 0xfe != data[1] & 0xfe
-                    or b >> 2 & 3 != rate or b >> 4 in (0, 15)):
-                break
-            pos += (144000 if version == 3 else 72000) * rates[b >> 4] // frequency + ((b >> 1) & 1)
-            frames += 1
-        if frames and (pos == len(data) or (pos + 128 == len(data) and data[pos:pos + 3] == b"TAG")):
-            out["duration"] = frames * (1152 if version == 3 else 576) / frequency
+        measured = _frame_duration(data, len(data))
+        if measured:
+            out["duration"] = measured
     out.update(codec="MP3", sample_rate=frequency, channels=1 if mono else 2)
 
 

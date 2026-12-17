@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from av_enrichment import extract
+from av_enrichment import extract, measure_mp3
 
 
 def read(raw, deep=True, size=None):
@@ -59,6 +59,30 @@ class AVTests(unittest.TestCase):
         result = read(xing, size=500000)
         self.assertAlmostEqual(result["duration"], 400 * 1152 / 44100)
         self.assertEqual((result["sample_rate"], result["channels"], result["codec"]), (44100, 2, "MP3"))
+
+    def test_stream_across_varying_frame_sizes_id3_and_read_boundaries(self):
+        class NoLargeReads(io.BytesIO):
+            def read(self, count=-1):
+                if not 0 < count <= 128*1024:
+                    raise AssertionError("Unexpected unbounded read")
+                return super().read(count)
+        frame = b"\xff\xfb\x90\0" + bytes(413)
+        padded = b"\xff\xfb\xa2\0" + bytes(519)
+        tag = id3(3, (b"TIT2", b"\0Music"))
+        raw = tag + (frame + padded) * 26_000 + b"TAG" + bytes(125)
+        for boundary in (len(tag)+5, 512*1024+3, 8*1024*1024):
+            seconds = measure_mp3(NoLargeReads(raw), raw[:boundary], len(raw))
+            self.assertAlmostEqual(seconds, 52_000 * 1152 / 44100)
+        cancelled = unittest.mock.Mock()
+        cancelled.is_set.return_value = True
+        self.assertIsNone(measure_mp3(NoLargeReads(raw), raw[:500], len(raw), cancelled))
+
+    def test_incomplete_or_corrupt_mp3_never_gets_a_guessed_duration(self):
+        frame = b"\xff\xfb\x90\0" + bytes(413)
+        raw = frame * 1024
+        for invalid in (raw[:-1], raw+b"x", raw[:417]+b"bad"+raw[420:], raw+b"TAG"):
+            self.assertIsNone(measure_mp3(io.BytesIO(invalid), invalid[:32], len(invalid)))
+        self.assertIsNone(measure_mp3(io.BytesIO(raw[:-1]), raw[:32], len(raw)))
 
     def test_wave_chunks_and_declared_size(self):
         def chunk(key, data):

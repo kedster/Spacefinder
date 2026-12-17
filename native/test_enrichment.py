@@ -16,10 +16,12 @@ from scan_core import Scanner
 from test_av_enrichment import id3
 
 
-def song(title, picture=None):
+def song(title, picture=None, *, duration=True):
     frames = [(b"TIT2", b"\0" + title.encode()), (b"TPE1", b"\0Sonic Test"),
               (b"TALB", b"\0Lunar Suite"), (b"TRCK", b"\x001/4"),
-              (b"TCON", b"\0Ambient"), (b"TDRC", b"\x002025"), (b"TLEN", b"\x0012000")]
+              (b"TCON", b"\0Ambient"), (b"TDRC", b"\x002025")]
+    if duration:
+        frames.append((b"TLEN", b"\x0012000"))
     if picture:
         frames.append((b"APIC", b"\0image/png\0\3\0" + picture))
     return id3(4, *frames)
@@ -74,6 +76,34 @@ class ScanAndTag(unittest.TestCase):
         with patch("enrichment.read", side_effect=AssertionError("complete file reread")):
             self.assertEqual(self.scan().cached, 1)
         self.assertEqual(before, hashlib.sha256(self.track.read_bytes()).digest())
+
+    def test_five_large_songs_recover_duration_and_stay_complete_after_rescan(self):
+        cover = self.picture()
+        frame = b"\xff\xfb\xe0\0" + bytes(1040)
+        for i in range(5):
+            path = self.root/f"music-{i}.mp3"
+            with path.open("wb") as output:
+                output.write(song(f"Song {i}", cover, duration=False))
+                output.write(frame * (8100+i))
+                output.write(b"TAG" + bytes(125))
+        with patch("av_enrichment.measure_mp3", return_value=None):
+            self.assertEqual(self.scan().partial, 5)
+        partial = self.tracks(completion="Partial")
+        lib.edit(self.index, partial, "Keep", "personal", self.stop, self.fail)
+        job = enrichment.Enricher(self.index, selection=partial)
+        job.run()
+        self.assertEqual(job.coverage["Full"], 5)
+        self.assertEqual(job.coverage["Partial"], 0)
+        with lib.library(self.index) as db:
+            for row in partial:
+                meta = lib.enrichment(db, row)
+                i = int(Path(row.path).stem[-1])
+                self.assertAlmostEqual(meta["fields"]["duration"], (8100+i)*1152/44100)
+                self.assertIn("MP3 frames", meta["fields"]["duration_source"])
+                self.assertFalse(enrichment.missing("Music", meta["fields"],meta["tags"],meta["cover"]))
+                self.assertEqual(lib.details(db, row, automatic=False)[:2], ("Keep","personal"))
+        with patch("enrichment.read", side_effect=AssertionError("cached music read twice")):
+            self.assertEqual(self.scan().cached, 5)
 
     def test_followup_rescan_adds_missing_art_and_preserves_owner_choices(self):
         self.track.write_bytes(song("Juno"))
