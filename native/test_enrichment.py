@@ -274,6 +274,54 @@ class ScanAndTag(unittest.TestCase):
                 enrichment.finish_music(fields)
                 self.assertEqual(fields["description"], "Original comment")
 
+    def test_provisional_cover_retries_only_when_due_and_stops_at_verified_art(self):
+        import music_art
+        art = self.picture()
+        self.track.write_bytes(song("Juno"))
+        self.scan()
+        row, = self.tracks()
+        def attempt(query=False):
+            task = enrichment.Enricher(self.index, selection=[row], repeat_art=True,
+                queries={row: ("Sonic Test", "Juno", "")} if query else None)
+            task.run()
+            self.assertFalse(task.error)
+            with lib.library(self.index) as db:
+                return lib.enrichment(db, row)
+        with patch("music_catalog.lookup") as lookup:
+            first = attempt(True)
+            self.assertEqual(first["fields"]["cover_source"], music_art.GENERATED)
+            self.assertEqual(first["state"], "Partial")
+            self.assertTrue(first["cover"])
+            self.assertEqual(attempt()["cover"], first["cover"])
+            self.assertEqual(lookup.call_count, 1)
+            with lib.library(self.index) as db, db:
+                db.execute("UPDATE art_checks SET due=0")
+            lookup.side_effect = lambda r,f,*_: f.update(cover=art, cover_source="Album")
+            self.assertEqual(attempt()["state"], "Full")
+            self.assertEqual(attempt()["cover"], art)
+            self.assertEqual(lookup.call_count, 2)
+            with lib.library(self.index) as db:
+                self.assertFalse(db.execute("SELECT 1 FROM art_checks").fetchone())
+
+    @unittest.skipUnless(os.name == "nt", "Windows cover picker")
+    def test_manual_cover_wins_over_embedded_art_and_cancels_retry(self):
+        import music_art
+        self.track.write_bytes(song("Juno", self.picture(), duration=False))
+        saved = self.track.read_bytes()
+        self.scan()
+        row, = self.tracks()
+        picture = self.root.parent / "choice.png"
+        picture.write_bytes(self.picture())
+        with lib.library(self.index) as db, db:
+            music_art.schedule(db, row, ("Demo", "Juno", ""), True, {})
+        music_art.change(self.index, row, "upload", str(picture), self.stop, self.fail)
+        with patch("music_catalog.lookup", side_effect=AssertionError):
+            self.scan()
+        with lib.library(self.index) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM art_checks").fetchone())
+            self.assertEqual(lib.enrichment(db, row)["fields"]["cover_source"], music_art.MANUAL)
+        self.assertEqual(self.track.read_bytes(), saved)
+
     def test_music_button_enriches_existing_index_and_shows_art(self):
         import time
         from spacefinder import App
