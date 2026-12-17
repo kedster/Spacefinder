@@ -317,6 +317,4 @@ def lookup(row, fields, query, protected, stop):
         fields["catalog_note"] = "Could not verify the catalog or local file. Retry after checking availability."
         return
     if not stop.is_set():
-        if result.get("catalog_source") and str(result.get("description_source", "")).startswith("Summary of "):
-            result.pop("description", None)
         fields.update(result)

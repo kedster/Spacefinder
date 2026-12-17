@@ -180,7 +180,9 @@ def read(row, route, deep, protected, cancel=None):
 
 def finish_music(fields):
     """Describe only observed facts and label the summary separately from embedded comments."""
-    if not fields.get("description") and fields.get("artist") and fields.get("title"):
+    generated = fields.get("description_source") in ("Summary of embedded fields",
+                                                    "Summary of indexed and catalog fields")
+    if (generated or not fields.get("description")) and fields.get("artist") and fields.get("title"):
         parts = [f"{fields['title']} by {fields['artist']}"]
         if fields.get("album"):
             parts.append(fields["album"])
@@ -422,6 +424,8 @@ class Enricher(threading.Thread):
                     # Preserve verified corrections across local passes on the same indexed file.
                     for k in ("artist", "title"):
                         fields.pop(k)
+                if fields.get("description"):
+                    existing.pop("description_source", None)
                 fields = {**existing, **fields}
         else:
             if not previous or previous[0] == "Unavailable":
