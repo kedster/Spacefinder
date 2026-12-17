@@ -328,7 +328,12 @@ def repair(index):
     from media_reindex import reindex_moves
     with library(index) as db:
         rows = pending(db)
-        moved = [(FileRow(*json.loads(raw)), new) for _, _, new, raw, phase in rows if phase == "moved"]
+        moved = []
+        for _, _, new, raw, phase in rows:
+            if phase == "moved":
+                values = json.loads(raw)
+                n = len(FileRow._fields)
+                moved.append((FileRow(*values[:n]), new, *values[n:]))
         if not moved:
             return None
         result = reindex_moves(index, moved)
@@ -354,17 +359,22 @@ def migrate(index, rows, plan, cancel, progress):
                                        or app_component(item.destination)):
                 raise ReviewError("Decision changed. Preview again.")
             with db:
+                original = list(row)
+                if item.modified is not None:
+                    original.append(item.modified)
                 db.execute("INSERT OR REPLACE INTO journal VALUES(?,?,?,?,?,?,?,?)",
-                           (batch, row.path, str(item.destination), json.dumps(list(row)), phase,
+                           (batch, row.path, str(item.destination), json.dumps(original), phase,
                             time.time(), item.temporary, tags))
                 if phase == "moved":
                     dest = Path(item.destination)
                     replacement = row._replace(path=str(dest), folder=str(dest.parent), name=dest.name)
+                    if item.modified is not None:
+                        replacement = replacement._replace(modified=item.modified)
                     manual = details(db, row, automatic=False)[1]
                     save(db, replacement, decision=state, tags=manual, target=goal, answers=answers)
                     db.execute("DELETE FROM enriched WHERE path=?", (normalized(dest),))
-                    db.execute("UPDATE enriched SET path=? WHERE path=? AND size=? AND modified=?",
-                               (normalized(dest), normalized(row.path), row.size, row.modified))
+                    db.execute("UPDATE enriched SET path=?,modified=? WHERE path=? AND size=? AND modified=?",
+                               (normalized(dest), replacement.modified, normalized(row.path), row.size, row.modified))
                     db.execute("DELETE FROM review WHERE path=?", (normalized(row.path),))
             if phase == "moved":
                 done += 1

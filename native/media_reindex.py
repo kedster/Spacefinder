@@ -166,7 +166,7 @@ class _Refresh:
             self.db.execute("INSERT INTO inventory_keys VALUES(?,?,?)", (did, name, identity))
         return "indexed"
 
-    def move(self, old, target):
+    def move(self, old, target, modified=None):
         source = _path(old.path)
         root = next((r for r in self.roots if contains(r, source)), None)
         if (not root or os.path.split(source) != (old.folder, old.name)
@@ -182,7 +182,10 @@ class _Refresh:
         if prior and (did != old.directory or prior != (old.size, old.modified)):
             raise _Gap("source_row_changed")
         _gone(source)
-        result = self.destination(old, _path(target), replay=not prior)
+        # Removable storage can round timestamps. Preserve the original key
+        # for source validation and use the verified destination time for replay.
+        final = old if modified is None else old._replace(modified=modified)
+        result = self.destination(final, _path(target), replay=not prior)
         if not prior:
             self.counts["replayed"] += 1
             return
@@ -227,7 +230,7 @@ class _Refresh:
 
 
 def reindex_moves(db_path, moves):
-    """Apply (old reports.FileRow, final path) pairs in one repeatable transaction."""
+    """Apply (old row, final path[, verified final timestamp]) in one transaction."""
     try:
         path = _path(db_path)
         _check_parents(path)
@@ -238,8 +241,8 @@ def reindex_moves(db_path, moves):
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("BEGIN IMMEDIATE")
             refresh = _Refresh(db, path)
-            for old, target in moves:
-                refresh.move(old, target)
+            for move in moves:
+                refresh.move(*move)
             return refresh.finish()
     except _Gap as error:
         gap = str(error)

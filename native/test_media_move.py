@@ -112,7 +112,7 @@ class MoveTests(unittest.TestCase):
     def test_blocked_locations_rejected_before_drive_access(self):
         row = self.row()
         with patch("media_move._volume", side_effect=AssertionError("volume access")):
-            for path in ("H:\\synthetic", "\\\\?\\H:\\synthetic", "\\\\host\\share",
+            for path in ("H:\\synthetic", "\\\\?\\H:\\synthetic", "\\\\host\\H$", "\\\\host",
                          "relative", "C:\\Windows\\directory", "C:\\safe\\..\\elsewhere"):
                 self.assertTrue(moves.plan_moves([row], path)[0].reason)
                 self.assertTrue(moves.plan_moves([row._replace(path=path + "\\x")], self.dest)[0].reason)

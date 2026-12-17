@@ -1,4 +1,4 @@
-"""Preview and move explicitly kept, indexed files on local Windows NTFS.
+"""Preview and move explicitly kept, indexed files on Windows storage.
 
 The caller owns review decisions and a durable private recovery journal. Never
 put source names, journal records or move results in application logs.
@@ -27,6 +27,7 @@ class MoveItem:
     method: str = ""
     temporary: str = ""
     snapshot: tuple = ()
+    modified: float | None = None
 
 
 @dataclass(frozen=True)
@@ -48,11 +49,20 @@ _COMPONENT = re.compile(r"\.(?:db\d*|sqlite\d*|mdb|accdb|mdf|ldf|wal|shm|exe|dll
 
 
 def _path(raw):
-    # Reject device/UNC paths and excluded drive letters before any system query.
+    # Validate the share itself as well as the path below it before any I/O.
     path = os.fspath(raw).replace("/", "\\")
-    if not WINDOWS or not re.match(r"^[A-Za-z]:\\", path) or path[:2].upper() == "H:":
-        raise _Blocked("Choose a permitted local Windows drive.")
-    parts = path[3:].casefold().rstrip("\\").split("\\")
+    drive, tail = ntpath.splitdrive(path)
+    if not WINDOWS or drive.upper() == "H:":
+        raise _Blocked("Choose a permitted Windows drive or network share.")
+    if drive.startswith("\\\\"):
+        share = drive[2:].split("\\")
+        if (len(share) != 2 or any(not s or s.endswith((".", " ")) or
+                re.search(r'[\x00-\x1f<>:"|?*@]', s) for s in share)
+                or share[1].casefold() in _PROTECTED | {"h$", "admin$", "ipc$"}):
+            raise _Blocked("Invalid or protected network share.")
+    elif not re.fullmatch("[a-zA-Z]:", drive) or not tail.startswith("\\"):
+        raise _Blocked("Choose a drive or network share.")
+    parts = tail.casefold().strip("\\").split("\\") if tail.strip("\\") else []
     if any(part in ("", ".", "..") or part in _PROTECTED for part in parts):
         raise _Blocked("Protected location or ambiguous path.")
     if "appdata" in parts and parts[parts.index("appdata"):][:3] != ["appdata", "local", "temp"]:
@@ -65,6 +75,10 @@ if WINDOWS:
     from windows_disk import api, close_handle, drive_type, kernel, open_volume, volume_info
 
     _device = api(kernel, "QueryDosDeviceW", w.DWORD, w.LPCWSTR, w.LPWSTR, w.DWORD)
+    _mapped = api(c.WinDLL("mpr"), "WNetGetConnectionW", w.DWORD, w.LPCWSTR, w.LPWSTR, w.LPDWORD)
+    _legacy = api(kernel, "GetFileInformationByHandle", w.BOOL, w.HANDLE, w.LPVOID)
+    _volume_handle = api(kernel, "GetVolumeInformationByHandleW", w.BOOL, w.HANDLE,
+                         w.LPWSTR, w.DWORD, w.LPDWORD, w.LPDWORD, w.LPDWORD, w.LPWSTR, w.DWORD)
     _final = api(kernel, "GetFinalPathNameByHandleW", w.DWORD, w.HANDLE, w.LPWSTR, w.DWORD, w.DWORD)
     _info = api(kernel, "GetFileInformationByHandleEx", w.BOOL, w.HANDLE, c.c_int, w.LPVOID, w.DWORD)
     _set = api(kernel, "SetFileInformationByHandle", w.BOOL, w.HANDLE, c.c_int, w.LPVOID, w.DWORD)
@@ -94,17 +108,21 @@ def _check(ok):
 
 
 def _volume(drive):
+    if drive.startswith("\\\\"):
+        return drive.casefold()
+    if drive_type(drive + "\\") == 4:
+        remote = c.create_unicode_buffer(32768)
+        error = _mapped(drive, remote, c.byref(w.DWORD(len(remote))))
+        if error:
+            raise c.WinError(error)
+        return _path(remote.value).casefold().rstrip("\\")
     target = c.create_unicode_buffer(1024)
     _check(_device(drive, target, len(target)))
     if not re.fullmatch(r"\\Device\\HarddiskVolume\d+", target.value, re.I):
-        raise _Blocked("Redirected and network drives are unsupported.")
+        raise _Blocked("Unsupported drive redirection.")
     root = drive + "\\"
-    fs = c.create_unicode_buffer(64)
     if drive_type(root) not in (2, 3):
-        raise _Blocked("Choose local storage.")
-    _check(volume_info(root, None, 0, None, None, None, fs, len(fs)))
-    if fs.value != "NTFS":
-        raise _Blocked("Both locations must be NTFS.")
+        raise _Blocked("Choose a writable drive or share.")
     return target.value
 
 
@@ -115,7 +133,24 @@ def _get(handle, kind, data):
 
 def _identity(handle):
     # FILE_ID_INFO contains the volume serial and 128-bit file ID.
-    return _get(handle, 18, c.create_string_buffer(24)).raw
+    try:
+        value = _get(handle, 18, c.create_string_buffer(24)).raw
+        if any(value[8:]):
+            return value
+    except OSError:
+        pass
+    # FAT and some SMB servers expose a 64-bit index only.
+    info = (w.DWORD * 13)()
+    _check(_legacy(handle, info))
+    if not (info[11] or info[12]):
+        raise _Blocked("Storage does not provide stable file identifiers.")
+    return info[7], info[11], info[12]
+
+
+def _filesystem(handle):
+    flags, fs = w.DWORD(), c.create_unicode_buffer(64)
+    _check(_volume_handle(handle, None, 0, None, None, c.byref(flags), fs, len(fs)))
+    return fs.value.upper(), flags.value
 
 
 def _reject_extra_metadata(handle):
@@ -123,7 +158,8 @@ def _reject_extra_metadata(handle):
     # FileEaInformation (7) returns FILE_EA_INFORMATION.EaSize in bytes.
     status = (c.c_size_t * 2)()  # IO_STATUS_BLOCK
     size = w.DWORD()
-    if _query(handle, status, c.byref(size), c.sizeof(size), 7) or size.value:
+    failure = _query(handle, status, c.byref(size), c.sizeof(size), 7)
+    if size.value or (failure and _filesystem(handle)[0] not in ("EXFAT", "FAT", "FAT32")):
         raise _Blocked("Cannot verify that all extended attributes would be preserved.")
 
 
@@ -151,14 +187,23 @@ def _validate(handle, path):
     if basic.attributes & 0x400:
         raise _Blocked("Links and reparse points are unsupported.")
     name = c.create_unicode_buffer(32768)
-    if _check(_final(handle, name, len(name), 0)) >= len(name) or name.value.lower() != io_path(path).lower():
+    drive, tail = ntpath.splitdrive(path)
+    expected = io_path(path).rstrip("\\").casefold()
+    length = _final(handle, name, len(name), 0)
+    if not length and (drive.startswith("\\\\") or drive_type(drive+"\\") == 4):
+        length = _final(handle, name, len(name), 8)  # SMB may only expose FILE_NAME_OPENED
+    actual = name.value.rstrip("\\").casefold()
+    if actual != expected and not drive.startswith("\\\\") and drive_type(drive+"\\") == 4:
+        expected = io_path(_volume(drive) + tail).rstrip("\\").casefold()
+    if _check(length) >= len(name) or actual != expected:
         raise _Blocked("Redirected or aliased path.")
     return basic
 
 
 def _folder(stack, folder):
-    current = folder[:3]
-    for part in folder[3:].split("\\"):
+    drive, tail = ntpath.splitdrive(folder)
+    current = drive + "\\"
+    for part in tail.strip("\\").split("\\"):
         current = ntpath.join(current, part)
         handle = stack.enter_context(_open(current, folder=True))
         if not _validate(handle, current).attributes & 0x10:
@@ -174,7 +219,14 @@ def _stamp(handle, path):
     if basic.attributes & ~(0x20 | 0x80 | 0x2000):
         raise _Blocked("Protected or special file attributes.")
     # FILE_STREAM_INFO must describe exactly the unnamed data stream.
-    streams = _get(handle, 7, c.create_string_buffer(4096)).raw
+    try:
+        streams = _get(handle, 7, c.create_string_buffer(4096)).raw
+    except OSError:
+        if _filesystem(handle)[1] & 0x40000:  # FILE_NAMED_STREAMS
+            raise
+        streams = None
+    if streams is None:
+        return (_identity(handle), standard.size, basic.modified, basic.created, basic.changed, basic.attributes)
     length = int.from_bytes(streams[4:8], "little")
     if streams[:4] != bytes(4) or streams[24:24 + length] != "::$DATA".encode("utf-16-le"):
         raise _Blocked("Additional or unknown file streams.")
@@ -182,9 +234,12 @@ def _stamp(handle, path):
 
 
 def _method(source, destination):
-    src_volume = _volume(source[:2])
-    dst_volume = src_volume if source[:2].lower() == destination[:2].lower() else _volume(destination[:2])
-    return "rename" if src_volume == dst_volume else "copy"
+    src, dst = (ntpath.splitdrive(p)[0] for p in (source, destination))
+    _volume(src)
+    if src.casefold() == dst.casefold():
+        return "rename"
+    _volume(dst)
+    return "copy"
 
 
 @contextmanager
@@ -197,7 +252,7 @@ def _locked(source, destination):
     with ExitStack() as stack:
         source_dir = _folder(stack, src_dir)
         target_dir = _folder(stack, dst_dir)
-        if source_dir == target_dir:
+        if source_dir == target_dir and ntpath.splitdrive(src_dir)[0].casefold() == ntpath.splitdrive(dst_dir)[0].casefold():
             raise _Blocked("Already in the destination folder.")
         handle = stack.enter_context(_open(source))
         stamp = _stamp(handle, source)
@@ -299,8 +354,14 @@ def _copy(source, staged, item):
     _check(_set(staged, 0, c.byref(basic), c.sizeof(basic)))
     _check(_flush(staged))
     stamp = _stamp(staged, item.temporary)
-    if stamp[1:4] != item.snapshot[-1][1:4] or stamp[-1] != basic.attributes:
+    if stamp[1] != item.size or stamp[-1] != basic.attributes:
         raise _Blocked("Copy metadata verification failed.")
+    if stamp[2:4] != item.snapshot[-1][2:4]:
+        fs, _ = _filesystem(staged)
+        tolerance = {"FAT": 2, "FAT32": 2, "EXFAT": .02}.get(fs, 0)
+        if any(abs(a-b) > tolerance * 10_000_000 for a,b in zip(stamp[2:4], item.snapshot[-1][2:4])):
+            raise _Blocked("Copy timestamp verification failed.")
+    return stamp
 
 
 def _execute(item, record):
@@ -322,7 +383,9 @@ def _execute(item, record):
                 with _open(item.temporary, create=True) as staged:
                     try:
                         _reject_extra_metadata(source)
-                        _copy(source, staged, item)
+                        copied = _copy(source, staged, item)
+                        if copied[2] != snapshot[-1][2]:
+                            item = replace(item, modified=(copied[2]-116444736000000000)/10_000_000)
                         if _stamp(source, item.source) != snapshot[-1]:
                             raise _Blocked("Source changed during copy.")
                         _publish(staged, item.destination)
@@ -334,7 +397,7 @@ def _execute(item, record):
                     record(item, "copied")
                     _reject_extra_metadata(source)
                     if (_stamp(source, item.source) != snapshot[-1]
-                            or _stamp(staged, item.destination)[1:4] != snapshot[-1][1:4]):
+                            or _stamp(staged, item.destination)[1:4] != copied[1:4]):
                         raise _Blocked("File changed after copy. Both files retained.")
                     _remove(source)
                     status = "moved"
