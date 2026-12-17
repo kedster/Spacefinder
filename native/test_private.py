@@ -117,7 +117,17 @@ class PrivateWindow(unittest.TestCase):
         app.withdraw()
         token = app.db_path
         try:
+            app.update_idletasks()
             self.assertIn("PRIVATE", app.title())
+            menu = app.nametowidget(app["menu"])
+            menus = {menu.entrycget(i, "label") for i in range(menu.index("end")+1)
+                     if menu.type(i) == "cascade"}
+            self.assertNotIn("Sources", menus)
+            scan = menu.nametowidget(menu.entrycget("Scan", "menu"))
+            labels = {scan.entrycget(i, "label") for i in range(scan.index("end")+1)
+                      if scan.type(i) != "separator"}
+            self.assertNotIn("Schedule scans…", labels)
+            self.assertNotIn("Live NTFS updates", labels)
             self.assertFalse(app.read_targets())
             app.set_targets([str(self.root)])
             app.start_scan(scheduled=True)
