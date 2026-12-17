@@ -119,6 +119,23 @@ class MoveTests(unittest.TestCase):
             for name in ("index.sqlite", "index.db-wal", "program.dll", "x.mp3:stream"):
                 self.assertTrue(moves.plan_moves([row._replace(path=str(self.root / name))], self.dest)[0].reason)
 
+    def test_connected_paths_validate_without_contacting_any_share(self):
+        self.assertEqual(moves._path(r"\\fixture\music\album"), r"\\fixture\music\album")
+        self.assertEqual(moves._path("X:\\"), "X:\\")
+        with patch("media_move._volume", return_value="volume"):
+            self.assertEqual(moves._method(r"C:\test\a.wav", r"\\fixture\music\a.wav"), "copy")
+            self.assertEqual(moves._method(r"\\host\a\x", r"\\host\b\x"), "copy")
+        with patch("media_move.drive_type", return_value=4), patch("media_move._mapped") as mapped:
+            def resolve(drive, data, length):
+                data.value = r"\\fixture\music"
+                return 0
+            mapped.side_effect = resolve
+            self.assertEqual(moves._volume("X:"), r"\\fixture\music")
+        for path in [r"\\.\C:\stuff", r"\\?\UNC\host\share", r"\\host\share\..\folder",
+                     r"\\host\share\Windows", r"\\host\H$\private", r"\\host\share\song:stream"]:
+            with self.assertRaises(ValueError):
+                moves._path(path)
+
     def test_no_overwrite_if_file_appears_after_validation(self):
         def collision(item, phase):
             self.assertEqual(phase, "planned")
