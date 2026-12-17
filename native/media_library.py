@@ -290,6 +290,114 @@ def app_component(path):
     return root != root.parent and root in Path(path).parents
 
 
+def duplicate_preview(index, rows, plan, cancel, progress):
+    """Merge indexed candidates, prior migrations and direct destination collisions."""
+    from collections import defaultdict
+    from media_move import compare_digest
+    from ntpath import splitdrive
+    if not plan or cancel.is_set():
+        return ()
+    sizes, names, songs = defaultdict(dict), defaultdict(dict), defaultdict(dict)
+    wanted_sizes = {r.size for r in rows}
+    wanted_names = {r.name.casefold() for r in rows}
+    selected = {normalized(r.path): r for r in rows}
+    identities = {}
+    protected = set(map(normalized, index_artifacts(index)))
+
+    def add(path, size, modified, song=None):
+        key = normalized(path)
+        if excluded(path) or key in protected or app_component(path):
+            return
+        item = path, size, modified
+        name = os.path.basename(key).casefold()
+        if size in wanted_sizes:
+            sizes[size][key] = item
+        if name in wanted_names:
+            names[name][key] = item
+        if song:
+            songs[song][key] = item
+
+    progress("Finding same-size files, matching names and song credits…")
+    with library(index) as db, closing(sqlite3.connect(Path(index).absolute().as_uri()+"?mode=ro", uri=True)) as source:
+        source.execute("PRAGMA trusted_schema=OFF")
+        source.set_progress_handler(cancel.is_set, 10000)
+        source.execute("CREATE TEMP TABLE wanted(size INTEGER, name TEXT)")
+        source.executemany("INSERT INTO wanted VALUES(?,?)", ((r.size, r.name.lower()) for r in rows))
+        for folder, name, size, modified in source.execute("""
+            SELECT d.path,f.name,f.size,f.mtime FROM files f JOIN dirs d ON f.dir=d.id
+            WHERE f.system=0 AND (f.size IN (SELECT size FROM wanted) OR f.lname IN (SELECT name FROM wanted))
+            AND d.path NOT LIKE 'h:%'"""):
+            if cancel.is_set():
+                return ()
+            add(os.path.join(folder, name), size, modified)
+        # Also include previous destinations outside the current scan roots.
+        for dest, raw in db.execute("SELECT destination,original FROM journal WHERE phase IN ('indexed','moved','copied')"):
+            if cancel.is_set():
+                return ()
+            original = json.loads(raw)
+            add(dest, original[5], original[10] if len(original) > 10 else original[6])
+        if any(r.category == "Audio" for r in rows):
+            for path, size, modified, raw in db.execute(
+                    "SELECT path,size,modified,fields FROM enriched WHERE route='Music' AND path NOT LIKE 'h:%'"):
+                if cancel.is_set():
+                    return ()
+                fields = json.loads(raw)
+                credit = tuple(" ".join(fields.get(k, "").casefold().split()) for k in ("artist", "title"))
+                if all(credit):
+                    if path in selected and (size, modified) == (selected[path].size, selected[path].modified):
+                        identities[path] = credit
+                    add(path, size, modified, credit)
+
+    digests = {}
+    def digest(path, size, modified):
+        k = normalized(path), size, modified
+        if k not in digests:
+            digests[k] = compare_digest(path, size, modified, cancel)
+        return digests[k]
+
+    checked = []
+    for i, item in enumerate(plan, 1):
+        if cancel.is_set():
+            return ()
+        if item.reason:
+            checked.append(item)
+            continue
+        progress(f"Comparing possible copies · {i:,}/{len(plan):,}")
+        key = normalized(item.source)
+        row = selected[key]
+        same_name = names[row.name.casefold()]
+        same_song = songs.get(identities.get(key), {})
+        candidates = {**sizes[item.size], **same_name, **same_song}
+        for path in item.occupied:
+            candidates.setdefault(normalized(path), (path, item.size, None))
+        warnings = list(item.warnings)
+        for other, (path, size, modified) in candidates.items():
+            if cancel.is_set():
+                return ()
+            if other == key:
+                continue
+            label = ""
+            if item.size == size:
+                a, b = digest(item.source, row.size, row.modified), digest(path, size, modified)
+                if a is None or b is None:
+                    label = "Possible copy · could not verify"
+                elif a == b:
+                    label = "Exact copy · SHA-256"
+            if not label:
+                if other in same_song:
+                    label = "Same artist and title · possible different edition"
+                elif other in same_name or path in item.occupied:
+                    label = "Same name · different content"
+                else:
+                    continue
+            location = ("destination folder" if normalized(os.path.dirname(path)) == normalized(os.path.dirname(item.destination))
+                        else "destination drive" if splitdrive(other)[0] == splitdrive(normalized(item.destination))[0]
+                        else "other location")
+            warnings.append(f"{label} · {location} · {path}")
+        checked.append(replace(item, warnings=tuple(warnings)))
+    return tuple(checked)
+
+
 def prepare(index, selection, folder, cancel, progress):
     from media_move import plan_moves
     rows = []
@@ -306,10 +414,11 @@ def prepare(index, selection, folder, cancel, progress):
         return (), (), 0
     if not rows:
         raise ReviewError("Mark the files you want to move Keep, then select them.")
-    plan = plan_moves(rows, folder, cancel=cancel)
-    return rows, tuple(replace(item, reason="SpaceFinder application folder.")
+    plan = plan_moves(rows, folder, cancel=cancel, keep_both=True)
+    plan = tuple(replace(item, reason="SpaceFinder application folder.")
                        if app_component(item.source) or app_component(item.destination) else item
-                       for item in plan), ignored
+                       for item in plan)
+    return rows, duplicate_preview(index, rows, plan, cancel, progress), ignored
 
 
 def pending(db):

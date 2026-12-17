@@ -28,6 +28,8 @@ class MoveItem:
     temporary: str = ""
     snapshot: tuple = ()
     modified: float | None = None
+    warnings: tuple = ()
+    occupied: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -164,7 +166,7 @@ def _reject_extra_metadata(handle):
 
 
 @contextmanager
-def _open(path, *, folder=False, create=False):
+def _open(path, *, folder=False, create=False, reading=False):
     # OPEN_REPARSE_POINT plus non-delete-sharing ancestor handles prevent
     # following links or swapping a path component during the operation.
     flags = 0x00200000
@@ -174,7 +176,9 @@ def _open(path, *, folder=False, create=False):
         flags |= 0x02000000  # BACKUP_SEMANTICS
     if create:
         access |= 0x40000000  # GENERIC_WRITE
-    handle = open_volume(io_path(path), access, 3 if folder else 0, None, 1 if create else 3, flags, None)
+    if reading:
+        access = 0x80000000
+    handle = open_volume(io_path(path), access, 3 if folder else int(reading), None, 1 if create else 3, flags, None)
     _check(handle != w.HANDLE(-1).value)
     try:
         yield handle
@@ -242,10 +246,18 @@ def _method(source, destination):
     return "copy"
 
 
+def _numbered(name, number):
+    stem, ext = ntpath.splitext(name)
+    return f"{stem} ({number}){ext}"
+
+
 @contextmanager
 def _locked(source, destination):
     source, destination = _path(source), _path(destination)
-    if ntpath.basename(source) != ntpath.basename(destination) or _COMPONENT.search(ntpath.basename(source)):
+    name, target = ntpath.basename(source), ntpath.basename(destination)
+    stem, ext = ntpath.splitext(name)
+    numbered = re.fullmatch(re.escape(stem) + r" \([1-9]\d*\)" + re.escape(ext), target)
+    if (name != target and not numbered) or _COMPONENT.search(name) or _COMPONENT.search(target):
         raise _Blocked("Application components, databases and renamed targets are excluded.")
     src_dir, dst_dir = _path(ntpath.dirname(source)), _path(ntpath.dirname(destination))
     method = _method(source, destination)
@@ -278,22 +290,43 @@ def _reason(exc):
     return "Invalid file or destination."
 
 
-def plan_moves(rows, destination, *, cancel=None):
-    """Read-only preview. Block every member of a duplicate basename group."""
+def plan_moves(rows, destination, *, cancel=None, keep_both=False):
+    """Read-only preview. Only propose numbered names for explicit keep-both previews."""
     rows = tuple(rows)
     counts = Counter(ntpath.basename(r.path).casefold() for r in rows)
     plan = []
+    reserved = set()
     for row in rows:
         if cancel is not None and cancel.is_set():
             return ()
         name = ntpath.basename(row.path)
         item = MoveItem(row.path, ntpath.join(destination, name), row.size)
         try:
-            if counts[name.casefold()] > 1:
+            if counts[name.casefold()] > 1 and not keep_both:
                 raise _Blocked("Several selected files share this destination name.")
             if row.system:
                 raise _Blocked("System files are excluded.")
             target = ntpath.join(_path(destination), name)
+            if keep_both:
+                _volume(ntpath.splitdrive(target)[0])
+                occupied = []
+                number = 1
+                with ExitStack() as stack:
+                    _folder(stack, ntpath.dirname(target))
+                    while True:
+                        if cancel is not None and cancel.is_set():
+                            return ()
+                        if target.casefold() not in reserved:
+                            try:
+                                with _open(target, folder=True):
+                                    occupied.append(target)
+                            except FileNotFoundError:
+                                break
+                        number += 1
+                        target = ntpath.join(ntpath.dirname(target), _numbered(name, number))
+                if number > 1:
+                    item = replace(item, occupied=tuple(occupied),
+                                   warnings=("Name already in use · proposed a numbered filename",))
             with _locked(row.path, target) as (_, method, snapshot):
                 stamp = snapshot[-1]
                 mtime = (stamp[2] - 116444736000000000) / 10_000_000
@@ -303,10 +336,32 @@ def plan_moves(rows, destination, *, cancel=None):
                 if method == "copy":
                     temporary = ntpath.join(ntpath.dirname(target), f".spacefinder-{uuid.uuid4().hex}.partial")
                 item = replace(item, destination=target, method=method, temporary=temporary, snapshot=snapshot)
+                reserved.add(target.casefold())
         except (OSError, ValueError, TypeError) as exc:
             item = replace(item, reason=_reason(exc))
         plan.append(item)
     return tuple(plan)
+
+
+def compare_digest(path, size, modified, cancel):
+    """Read one indexed candidate by handle without following redirections."""
+    try:
+        path = _path(path)
+        _volume(ntpath.splitdrive(path)[0])
+        with ExitStack() as stack:
+            _folder(stack, ntpath.dirname(path))
+            handle = stack.enter_context(_open(path, reading=True))
+            basic = _validate(handle, path)
+            standard = _get(handle, 1, _Standard())
+            if standard.directory or basic.attributes & (0x4 | 0x1000 | 0x4000 | 0x40000 | 0x400000):
+                return None
+            when = (basic.modified - 116444736000000000) / 10_000_000
+            if (standard.size != size or
+                    (modified is not None and not math.isclose(when, modified, abs_tol=.000002, rel_tol=0))):
+                return None
+            return _digest(handle, size, cancel=cancel)
+    except (OSError, ValueError):
+        return None
 
 
 def _publish(handle, destination):
@@ -324,11 +379,13 @@ def _remove(handle):
     _check(_set(handle, 4, c.byref(delete), c.sizeof(delete)))
 
 
-def _digest(handle, size, output=None):
+def _digest(handle, size, output=None, *, cancel=None):
     block = c.create_string_buffer(1024 * 1024)
     read, written = w.DWORD(), w.DWORD()
     digest = hashlib.sha256()
     while True:
+        if cancel is not None and cancel.is_set():
+            raise _Blocked("Cancelled.")
         _check(_read(handle, block, len(block), c.byref(read), None))
         if not read.value:
             break

@@ -765,28 +765,44 @@ class ReviewPanel(tk.Toplevel):
             self.notice.configure(text="Preview canceled. No files moved.")
             return
         count = sum(not item.reason for item in plan)
+        flagged = sum(bool(item.warnings) and not item.reason for item in plan)
         size = sum(item.size for item in plan if not item.reason)
         summary = (f"Move {count:,} files · {human(size)} · {len(plan)-count:,} blocked · {ignored:,} not marked Keep\n"
-                   f"Destination · {folder}\nOne folder. No overwrites. Cross-drive copies are verified before removal. "
-                   "Destinations outside scan targets stay outside the search index.")
+                   f"Destination · {folder}\n{flagged:,} flagged · Existing names get numbered copies. No overwrites. "
+                   "Checked the current index, prior moves and occupied target names. Other unindexed copies may exist. "
+                   "Files outside scan targets remain in Move history.")
         self.notice.configure(text="Review the plan before moving any files.")
-        dialog, footer = list_window(self, "Preview move", summary, lambda i: plan[i:i+lib.PAGE+1],
-                                     lambda r: f"{r.reason or r.method} · {human(r.size)}\n{r.source}\n→ {r.destination}")
+        display = sorted(plan, key=lambda r: not r.warnings)
+        dialog, footer = list_window(self, "Preview move", summary, lambda i: display[i:i+lib.PAGE+1],
+                                     lambda r: "\n".join((f"{r.reason or r.method} · {human(r.size)}",
+                                                           r.source, f"→ {r.destination}", *r.warnings)))
+        include = tk.BooleanVar(dialog, False)
+
+        def update_count():
+            amount = count if include.get() else count - flagged
+            button.configure(text=f"Move {amount:,} files", state="normal" if amount else "disabled")
 
         def approve():
             if not self.current():
                 dialog.destroy()
                 return
-            if not messagebox.askyesno("Confirm move", f"Move {count:,} files to {folder}?\n\n"
+            approved = tuple(p for p in plan if include.get() or not p.warnings)
+            amount = sum(not item.reason for item in approved)
+            warning = f"Includes {flagged:,} flagged files. Existing copies stay in place.\n" if flagged and include.get() else ""
+            if not messagebox.askyesno("Confirm move", f"Move {amount:,} files to {folder}?\n\n{warning}"
                                        "This removes the original files from their current folders. "
                                        "SpaceFinder will update the index afterward.", parent=dialog, default="no"):
                 return
             dialog.destroy()
             self.owner.stop_enrichment()
-            self.job("Moving kept files…", lib.migrate, (self.index, rows, plan), self.finished, moving=True)
+            self.job("Moving kept files…", lib.migrate, (self.index, rows, approved), self.finished, moving=True)
 
-        ttk.Button(footer, text=f"Move {count:,} files", command=approve,
-                   state="normal" if count else "disabled").pack(side="right")
+        button = ttk.Button(footer, command=approve)
+        button.pack(side="right")
+        if flagged:
+            ttk.Checkbutton(footer, text=f"Include {flagged:,} flagged files", variable=include,
+                            command=update_count).pack(side="right", padx=6)
+        update_count()
 
     def finished(self, result):
         results, receipt = result
