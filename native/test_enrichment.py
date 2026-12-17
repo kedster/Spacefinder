@@ -405,6 +405,23 @@ class ScanAndTag(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
 
     @unittest.skipUnless(os.name == "nt", "Windows migration")
+    def test_explicit_copy_preserves_both_index_entries_and_manual_tags(self):
+        self.track.write_bytes(song("Two", self.picture()))
+        shelf = self.root/"second"
+        shelf.mkdir()
+        self.scan()
+        row, = self.tracks()
+        lib.edit(self.index, [row], "Keep", "listened", self.stop, self.fail)
+        rows, plan, _ = lib.prepare(self.index, [row], str(shelf), self.stop, lambda _: None, retain=True)
+        result, receipt = lib.migrate(self.index, rows, plan, self.stop, lambda _: None)
+        self.assertEqual(result[0].status, "duplicated", result[0].reason)
+        self.assertEqual(receipt["state"], "ready")
+        self.assertEqual((receipt["indexed"], receipt["removed"]), (1,0))
+        self.assertEqual((shelf/"one.mp3").read_bytes(), self.track.read_bytes())
+        self.assertEqual(len(self.tracks(tag="listened", completion="Full")), 2)
+        self.assertIsNone(lib.repair(self.index))
+
+    @unittest.skipUnless(os.name == "nt", "Windows migration")
     def test_nested_duplicate_and_edition_warnings_preserve_existing_names(self):
         self.track.write_bytes(song("Juno"))
         shelf = self.root/"shelf"

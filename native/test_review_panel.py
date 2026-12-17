@@ -208,6 +208,39 @@ class MediaWorkflow(unittest.TestCase):
                 self.app.enricher.join(5)
         self.assertFalse(self.app.enricher.is_alive())
 
+    @unittest.skipUnless(os.name == "nt", "Windows copy")
+    def test_ui_copy_requires_explicit_duplicate_override(self):
+        from tkinter import ttk
+        (self.dest/"concert.flac").write_text("concert.flac")
+        self.scan()
+        self.open_panel()
+        pane = self.pane
+        key = next(i for i, (r, _) in pane.rows.items() if Path(r.path) == self.src/"concert.flac")
+        pane.tree.selection_set(key)
+        with patch("review_panel.messagebox.askyesno", return_value=True):
+            pane.keep.invoke()
+            self.wait()
+        with patch("review_panel.filedialog.askdirectory", return_value=str(self.dest)):
+            pane.copy_files.invoke()
+            self.wait()
+        preview = pane.grab_current()
+        self.assertIsNotNone(preview, pane.notice["text"])
+        def children(widget):
+            for child in widget.winfo_children():
+                yield child
+                yield from children(child)
+        include = next(b for b in children(preview) if isinstance(b, ttk.Checkbutton))
+        button = next(b for b in children(preview) if isinstance(b, ttk.Button) and b["text"].startswith("Copy "))
+        self.assertTrue(button.instate(["disabled"]))
+        include.invoke()
+        self.assertFalse(button.instate(["disabled"]))
+        with patch("review_panel.messagebox.askyesno", return_value=True) as confirm:
+            button.invoke()
+            self.wait()
+            self.assertIn("Originals will stay", confirm.call_args.args[1])
+        for file in (self.src/"concert.flac", self.dest/"concert.flac", self.dest/"concert (2).flac"):
+            self.assertEqual(file.read_text(), "concert.flac")
+
     @unittest.skipUnless(os.name == "nt", "Windows NTFS move")
     def test_ui_verified_move_tag_and_refresh(self):
         from tkinter import ttk
