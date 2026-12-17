@@ -65,18 +65,29 @@ def hint(row, fields):
 
 
 def envelope(raw, stop):
-    """10 ms mono energy buckets, bounded even for misleading duration headers."""
+    """5 ms mono energy buckets, bounded even for misleading duration headers."""
     import miniaudio
     values = []
     with closing(miniaudio.stream_memory(raw, nchannels=1, sample_rate=8000, frames_to_read=8000)) as stream:
         for block in stream:
-            if stop.is_set() or len(values) >= 90000:
+            if stop.is_set() or len(values) >= 180000:
                 break
-            values.extend(sum(map(abs, block[i:i+80])) for i in range(0, len(block)-79, 80))
+            values.extend(sum(map(abs, block[i:i+40])) for i in range(0, len(block)-39, 40))
     return values
 
 
 def similarity(song, clip):
+    """Align 10 ms windows at both 5 ms phases to tolerate encoder delay."""
+    def windows(data, offset):
+        return [a+b for a, b in zip(data[offset::2], data[offset+1::2])]
+    preview = windows(clip, 0)
+    score = agreement(windows(song, 0), preview)
+    if score < .80:
+        score = max(score, agreement(windows(song, 1), preview))
+    return score
+
+
+def agreement(song, clip):
     """Find the best offset by comparing the direction of energy changes at two scales."""
     if len(clip) < 2000 or len(song) < len(clip) - 200:
         return 0
@@ -199,6 +210,14 @@ def match(row, fields, query, protected, stop):
         video(fields, artist, title, video_id, stop)
         return
     hits = candidates(artist, title, fields, stop)
+    reversed_tags = False
+    if (not hits and title and key(artist) == key(fields.get("artist", ""))
+            and key(title) == key(fields.get("title", ""))):
+        # An exact reversed credit is a search hint only. Require the same audio proof.
+        hits = candidates(title, artist, fields, stop)
+        if hits:
+            reversed_tags = True
+            artist, title = title, artist
     if not hits:
         fields["catalog_note"] = "No matching release. Check the artist and version or supply an artist video ID."
         return
@@ -257,6 +276,10 @@ def match(row, fields, query, protected, stop):
         fields["catalog_source"] = "https://www.deezer.com/track/" + str(int(track["id"]))
         fields["catalog_note"] = (f"Local preview agreement {score:.1%}. Reference release for the recording. "
                                   "Original file edition unknown.")
+        if reversed_tags:
+            fields["embedded_artist"], fields["embedded_title"] = fields["artist"], fields["title"]
+            fields["artist"], fields["title"] = track["artist"]["name"], track["title"]
+            fields["catalog_note"] += " Corrected reversed artist and title in the index."
         fields.setdefault("artist", clean(track["artist"]["name"]) or artist)
         fields.setdefault("title", clean(track["title"]) or title)
         fields.setdefault("album", album["title"])

@@ -417,6 +417,11 @@ class Enricher(threading.Thread):
                 existing.pop("note", None)
                 if old["cover"]:
                     existing["cover"] = old["cover"]
+                if existing.get("embedded_artist") and all(
+                        fields.get(k) == existing.get("embedded_" + k) for k in ("artist", "title")):
+                    # Preserve verified corrections across local passes on the same indexed file.
+                    for k in ("artist", "title"):
+                        fields.pop(k)
                 fields = {**existing, **fields}
         else:
             if not previous or previous[0] == "Unavailable":

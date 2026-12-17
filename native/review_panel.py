@@ -468,7 +468,8 @@ class ReviewPanel(tk.Toplevel):
             "Deezer receives these searches. SpaceFinder compares previews locally. "
             "For a live version you can supply an artist’s YouTube video ID instead. "
             "Only that ID goes to YouTube. No files or paths are uploaded. "
-            "Matches fill gaps using a reference release and leave the originals alone."
+            "Audio matches can fill gaps and correct reversed artist/title tags in the index. "
+            "Your files stay unchanged."
         )).pack(fill="x")
         area = ttk.Frame(dialog)
         area.pack(fill="both", expand=True)
