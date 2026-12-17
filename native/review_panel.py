@@ -230,8 +230,9 @@ class ReviewPanel(tk.Toplevel):
         self.button(bottom, "Skip", lambda: self.edit("Skip"))
         self.button(bottom, "Reset decision", lambda: self.edit("Unreviewed"))
         self.move = self.button(bottom, "Preview move…", self.preview)
+        self.copy_files = self.button(bottom, "Preview copy…", lambda: self.preview(retain=True))
         self.art_button = self.button(bottom, "Cover art…", self.cover_options)
-        ttk.Label(bottom, text="Only selected Keep files move. Skip never deletes.", wraplength=340).pack(side="left")
+        ttk.Label(bottom, text="Only selected Keep files transfer.", wraplength=230).pack(side="left")
         tags = self.line(body, "bottom")
         ttk.Label(tags, text="SpaceFinder tags").pack(side="left")
         self.tags = ttk.Entry(tags)
@@ -798,13 +799,14 @@ class ReviewPanel(tk.Toplevel):
             self.refresh_models.state(["disabled"])
             self.job("Reviewing…", lib.analyze, (self.index, spec, target, models, self.content.get()), self.updated)
 
-    def preview(self):
+    def preview(self, retain=False):
+        from functools import partial
         spec = self.selection_spec()
         if not spec:
             return
         folder = filedialog.askdirectory(parent=self, title="Destination for kept files", mustexist=True)
         if folder:
-            self.job("Checking destination and files…", lib.prepare, (self.index, spec, folder),
+            self.job("Checking destination and files…", partial(lib.prepare, retain=retain), (self.index, spec, folder),
                      lambda result: self.show_plan(folder, result))
 
     def show_plan(self, folder, result):
@@ -815,20 +817,22 @@ class ReviewPanel(tk.Toplevel):
         count = sum(not item.reason for item in plan)
         flagged = sum(bool(item.warnings) and not item.reason for item in plan)
         size = sum(item.size for item in plan if not item.reason)
-        summary = (f"Move {count:,} files · {human(size)} · {len(plan)-count:,} blocked · {ignored:,} not marked Keep\n"
+        retain = bool(plan and plan[0].retain)
+        verb = "Copy" if retain else "Move"
+        summary = (f"{verb} {count:,} files · {human(size)} · {len(plan)-count:,} blocked · {ignored:,} not marked Keep\n"
                    f"Destination · {folder}\n{flagged:,} flagged · Existing names get numbered copies. No overwrites. "
                    "Checked the current index, prior moves and occupied target names. Other unindexed copies may exist. "
                    "Files outside scan targets remain in Move history.")
-        self.notice.configure(text="Review the plan before moving any files.")
+        self.notice.configure(text="Review the plan before transferring any files.")
         display = sorted(plan, key=lambda r: not r.warnings)
-        dialog, footer = list_window(self, "Preview move", summary, lambda i: display[i:i+lib.PAGE+1],
+        dialog, footer = list_window(self, "Preview " + verb.lower(), summary, lambda i: display[i:i+lib.PAGE+1],
                                      lambda r: "\n".join((f"{r.reason or r.method} · {human(r.size)}",
                                                            r.source, f"→ {r.destination}", *r.warnings)))
         include = tk.BooleanVar(dialog, False)
 
         def update_count():
             amount = count if include.get() else count - flagged
-            button.configure(text=f"Move {amount:,} files", state="normal" if amount else "disabled")
+            button.configure(text=f"{verb} {amount:,} files", state="normal" if amount else "disabled")
 
         def approve():
             if not self.current():
@@ -837,13 +841,13 @@ class ReviewPanel(tk.Toplevel):
             approved = tuple(p for p in plan if include.get() or not p.warnings)
             amount = sum(not item.reason for item in approved)
             warning = f"Includes {flagged:,} flagged files. Existing copies stay in place.\n" if flagged and include.get() else ""
-            if not messagebox.askyesno("Confirm move", f"Move {amount:,} files to {folder}?\n\n{warning}"
-                                       "This removes the original files from their current folders. "
+            effect = "Originals will stay in place." if retain else "The originals will be removed from their current folders."
+            if not messagebox.askyesno("Confirm " + verb.lower(), f"{verb} {amount:,} files to {folder}?\n\n{warning}{effect} "
                                        "SpaceFinder will update the index afterward.", parent=dialog, default="no"):
                 return
             dialog.destroy()
             self.owner.stop_enrichment()
-            self.job("Moving kept files…", lib.migrate, (self.index, rows, approved), self.finished, moving=True)
+            self.job("Transferring kept files…", lib.migrate, (self.index, rows, approved), self.finished, moving=True)
 
         button = ttk.Button(footer, command=approve)
         button.pack(side="right")
@@ -855,11 +859,12 @@ class ReviewPanel(tk.Toplevel):
     def finished(self, result):
         results, receipt = result
         moved = sum(r.status == "moved" for r in results)
-        message = f"{moved:,} moved · {len(results)-moved:,} not moved. "
+        copied = sum(r.status == "duplicated" for r in results)
+        message = f"{moved:,} moved · {copied:,} copied · {len(results)-moved-copied:,} incomplete. "
         if receipt and receipt["state"] == "ready":
             message += (f"Index updated · {receipt['indexed']:,} added · {receipt['outside']:,} outside targets · "
                         f"{receipt['excluded']:,} filtered out.")
-            self.owner.load_index(restore_settings=False, operation="Move complete")
+            self.owner.load_index(restore_settings=False, operation="Transfer complete")
             self.base = lib.stamp(self.owner.db)
             self.initial = ()
             self.args = self.owner.search_args()
@@ -868,12 +873,12 @@ class ReviewPanel(tk.Toplevel):
             self.scope.configure(text="Updated main search after move · Use Move history for destination paths.")
             self.page(0, message)
         else:
-            if receipt or moved:
+            if receipt or moved or copied:
                 message += "Index update incomplete. Check Move history, retry or rescan."
                 self.owner.status.set(message)
             self.notice.configure(text=message)
         if results:
-            list_window(self, "Move results", message, lambda i: results[i:i+lib.PAGE+1],
+            list_window(self, "Transfer results", message, lambda i: results[i:i+lib.PAGE+1],
                         lambda r: f"{r.status} · {r.reason or r.item.method}\n{r.item.source}\n→ {r.item.destination}")
 
     def history(self):

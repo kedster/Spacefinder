@@ -111,7 +111,7 @@ class _Refresh:
         self.touched[did] = current
         return did
 
-    def destination(self, old, target, replay):
+    def destination(self, old, target, replay, retain=False):
         root = next((r for r in self.roots if contains(r, target)), None)
         if root is None:
             return "outside"
@@ -126,6 +126,8 @@ class _Refresh:
         if did in self.created:
             self.created[did].add(name)
         prior = self.db.execute("SELECT size,mtime FROM files WHERE dir=? AND name=?", (did, name)).fetchone()
+        if prior and retain:
+            replay = True
         if prior and not replay:
             raise _Gap("destination_conflict")
         if (os.path.normcase(target) in self.protected or
@@ -157,7 +159,7 @@ class _Refresh:
             # including keys minted by a different scanner backend.
             key = self.db.execute("SELECT identity FROM inventory_keys WHERE dir=? AND name=?",
                                   (old.directory, old.name)).fetchone()
-            if key and key[0] and info.st_dev and info.st_dev == _directory(old.folder).st_dev:
+            if not retain and key and key[0] and info.st_dev and info.st_dev == _directory(old.folder).st_dev:
                 identity = key[0]
             else:
                 if not info.st_ino:
@@ -166,7 +168,7 @@ class _Refresh:
             self.db.execute("INSERT INTO inventory_keys VALUES(?,?,?)", (did, name, identity))
         return "indexed"
 
-    def move(self, old, target, modified=None):
+    def move(self, old, target, modified=None, retain=False):
         source = _path(old.path)
         root = next((r for r in self.roots if contains(r, source)), None)
         if (not root or os.path.split(source) != (old.folder, old.name)
@@ -181,11 +183,17 @@ class _Refresh:
         # that only on replay, after confirming the final indexed state.
         if prior and (did != old.directory or prior != (old.size, old.modified)):
             raise _Gap("source_row_changed")
-        _gone(source)
+        if not retain:
+            _gone(source)
+        elif not prior:
+            raise _Gap("source_not_indexed")
         # Removable storage can round timestamps. Preserve the original key
         # for source validation and use the verified destination time for replay.
         final = old if modified is None else old._replace(modified=modified)
-        result = self.destination(final, _path(target), replay=not prior)
+        result = self.destination(final, _path(target), replay=not prior, retain=retain)
+        if retain:
+            self.counts[result] += 1
+            return
         if not prior:
             self.counts["replayed"] += 1
             return
@@ -196,7 +204,7 @@ class _Refresh:
         self.counts[result] += 1
 
     def finish(self):
-        if self.counts["removed"]:
+        if self.counts["removed"] or self.counts["indexed"]:
             self.db.execute("CREATE TEMP TABLE rollup_scope(id INTEGER PRIMARY KEY)")
             for did, folder in self.touched.items():
                 info = _directory(folder)
@@ -230,7 +238,7 @@ class _Refresh:
 
 
 def reindex_moves(db_path, moves):
-    """Apply (old row, final path[, verified final timestamp]) in one transaction."""
+    """Apply (old row, final path[, final timestamp, retain source]) in one transaction."""
     try:
         path = _path(db_path)
         _check_parents(path)

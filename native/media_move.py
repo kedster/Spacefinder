@@ -30,6 +30,7 @@ class MoveItem:
     modified: float | None = None
     warnings: tuple = ()
     occupied: tuple = ()
+    retain: bool = False
 
 
 @dataclass(frozen=True)
@@ -252,7 +253,7 @@ def _numbered(name, number):
 
 
 @contextmanager
-def _locked(source, destination):
+def _locked(source, destination, retain=False):
     source, destination = _path(source), _path(destination)
     name, target = ntpath.basename(source), ntpath.basename(destination)
     stem, ext = ntpath.splitext(name)
@@ -261,12 +262,14 @@ def _locked(source, destination):
         raise _Blocked("Application components, databases and renamed targets are excluded.")
     src_dir, dst_dir = _path(ntpath.dirname(source)), _path(ntpath.dirname(destination))
     method = _method(source, destination)
+    if retain:
+        method = "copy"
     with ExitStack() as stack:
         source_dir = _folder(stack, src_dir)
         target_dir = _folder(stack, dst_dir)
-        if source_dir == target_dir and ntpath.splitdrive(src_dir)[0].casefold() == ntpath.splitdrive(dst_dir)[0].casefold():
+        if not retain and source_dir == target_dir and ntpath.splitdrive(src_dir)[0].casefold() == ntpath.splitdrive(dst_dir)[0].casefold():
             raise _Blocked("Already in the destination folder.")
-        handle = stack.enter_context(_open(source))
+        handle = stack.enter_context(_open(source, reading=retain))
         stamp = _stamp(handle, source)
         try:
             with _open(destination, folder=True):
@@ -290,7 +293,7 @@ def _reason(exc):
     return "Invalid file or destination."
 
 
-def plan_moves(rows, destination, *, cancel=None, keep_both=False):
+def plan_moves(rows, destination, *, cancel=None, keep_both=False, retain=False):
     """Read-only preview. Only propose numbered names for explicit keep-both previews."""
     rows = tuple(rows)
     counts = Counter(ntpath.basename(r.path).casefold() for r in rows)
@@ -300,7 +303,7 @@ def plan_moves(rows, destination, *, cancel=None, keep_both=False):
         if cancel is not None and cancel.is_set():
             return ()
         name = ntpath.basename(row.path)
-        item = MoveItem(row.path, ntpath.join(destination, name), row.size)
+        item = MoveItem(row.path, ntpath.join(destination, name), row.size, retain=retain)
         try:
             if counts[name.casefold()] > 1 and not keep_both:
                 raise _Blocked("Several selected files share this destination name.")
@@ -327,7 +330,7 @@ def plan_moves(rows, destination, *, cancel=None, keep_both=False):
                 if number > 1:
                     item = replace(item, occupied=tuple(occupied),
                                    warnings=("Name already in use · proposed a numbered filename",))
-            with _locked(row.path, target) as (_, method, snapshot):
+            with _locked(row.path, target, retain) as (_, method, snapshot):
                 stamp = snapshot[-1]
                 mtime = (stamp[2] - 116444736000000000) / 10_000_000
                 if row.size != stamp[1] or not math.isclose(row.modified, mtime, rel_tol=0, abs_tol=0.000001):
@@ -424,7 +427,7 @@ def _copy(source, staged, item):
 def _execute(item, record):
     status = "failed"
     try:
-        with _locked(item.source, item.destination) as (source, method, snapshot):
+        with _locked(item.source, item.destination, item.retain) as (source, method, snapshot):
             if snapshot != item.snapshot or method != item.method or item.size != snapshot[-1][1]:
                 raise _Blocked("Source or destination changed since preview.")
             record(item, "planned")
@@ -456,9 +459,12 @@ def _execute(item, record):
                     if (_stamp(source, item.source) != snapshot[-1]
                             or _stamp(staged, item.destination)[1:4] != copied[1:4]):
                         raise _Blocked("File changed after copy. Both files retained.")
-                    _remove(source)
-                    status = "moved"
-        record(item, "moved")
+                    if item.retain:
+                        status = "duplicated"
+                    else:
+                        _remove(source)
+                        status = "moved"
+        record(item, status)
     except (OSError, ValueError) as exc:
         return MoveResult(item, status, _reason(exc))
     return MoveResult(item, status)

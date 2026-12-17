@@ -333,7 +333,7 @@ def duplicate_preview(index, rows, plan, cancel, progress):
                 return ()
             add(os.path.join(folder, name), size, modified)
         # Also include previous destinations outside the current scan roots.
-        for dest, raw in db.execute("SELECT destination,original FROM journal WHERE phase IN ('indexed','moved','copied')"):
+        for dest, raw in db.execute("SELECT destination,original FROM journal WHERE phase IN ('indexed','moved','copied','duplicated','copy indexed')"):
             if cancel.is_set():
                 return ()
             original = json.loads(raw)
@@ -400,7 +400,7 @@ def duplicate_preview(index, rows, plan, cancel, progress):
     return tuple(checked)
 
 
-def prepare(index, selection, folder, cancel, progress):
+def prepare(index, selection, folder, cancel, progress, *, retain=False):
     from media_move import plan_moves
     rows = []
     ignored = 0
@@ -416,7 +416,7 @@ def prepare(index, selection, folder, cancel, progress):
         return (), (), 0
     if not rows:
         raise ReviewError("Mark the files you want to move Keep, then select them.")
-    plan = plan_moves(rows, folder, cancel=cancel, keep_both=True)
+    plan = plan_moves(rows, folder, cancel=cancel, keep_both=True, retain=retain)
     plan = tuple(replace(item, reason="SpaceFinder application folder.")
                        if app_component(item.source) or app_component(item.destination) else item
                        for item in plan)
@@ -425,7 +425,7 @@ def prepare(index, selection, folder, cancel, progress):
 
 def pending(db):
     return db.execute("""SELECT batch,source,destination,original,phase FROM journal
-                         WHERE phase IN ('planned','copied','moved') ORDER BY updated""").fetchall()
+                         WHERE phase IN ('planned','copied','moved','duplicated') ORDER BY updated""").fetchall()
 
 
 def history(index, offset):
@@ -441,10 +441,10 @@ def repair(index):
         rows = pending(db)
         moved = []
         for _, _, new, raw, phase in rows:
-            if phase == "moved":
+            if phase in ("moved", "duplicated"):
                 values = json.loads(raw)
                 n = len(FileRow._fields)
-                moved.append((FileRow(*values[:n]), new, *values[n:]))
+                moved.append((FileRow(*values[:n]), new, values[n] if len(values)>n else None, phase=="duplicated"))
         if not moved:
             return None
         result = reindex_moves(index, moved)
@@ -452,6 +452,8 @@ def repair(index):
             with db:
                 db.executemany("UPDATE journal SET phase='indexed' WHERE batch=? AND source=? AND phase='moved'",
                                [(batch, src) for batch, src, _, _, phase in rows if phase == "moved"])
+                db.executemany("UPDATE journal SET phase='copy indexed' WHERE batch=? AND source=? AND phase='duplicated'",
+                               [(batch, src) for batch, src, _, _, phase in rows if phase == "duplicated"])
         return result
 
 
@@ -476,7 +478,7 @@ def migrate(index, rows, plan, cancel, progress):
                 db.execute("INSERT OR REPLACE INTO journal VALUES(?,?,?,?,?,?,?,?)",
                            (batch, row.path, str(item.destination), json.dumps(original), phase,
                             time.time(), item.temporary, tags))
-                if phase == "moved":
+                if phase in ("moved", "duplicated"):
                     dest = Path(item.destination)
                     replacement = row._replace(path=str(dest), folder=str(dest.parent), name=dest.name)
                     if item.modified is not None:
@@ -485,14 +487,17 @@ def migrate(index, rows, plan, cancel, progress):
                     save(db, replacement, decision=state, tags=manual, target=goal, answers=answers)
                     db.execute("DELETE FROM enriched WHERE path=?", (normalized(dest),))
                     db.execute("DELETE FROM art_checks WHERE path=?", (normalized(dest),))
-                    db.execute("UPDATE art_checks SET path=?,modified=? WHERE path=? AND size=? AND modified=?",
-                               (normalized(dest), replacement.modified, normalized(row.path), row.size, row.modified))
-                    db.execute("UPDATE enriched SET path=?,modified=? WHERE path=? AND size=? AND modified=?",
-                               (normalized(dest), replacement.modified, normalized(row.path), row.size, row.modified))
-                    db.execute("DELETE FROM review WHERE path=?", (normalized(row.path),))
-            if phase == "moved":
+                    params = normalized(dest), replacement.modified, normalized(row.path), row.size, row.modified
+                    if item.retain:
+                        db.execute("""INSERT INTO enriched SELECT ?,size,?,version,route,lap,state,tags,fields,cover
+                                      FROM enriched WHERE path=? AND size=? AND modified=?""", params)
+                    else:
+                        db.execute("UPDATE art_checks SET path=?,modified=? WHERE path=? AND size=? AND modified=?", params)
+                        db.execute("UPDATE enriched SET path=?,modified=? WHERE path=? AND size=? AND modified=?", params)
+                        db.execute("DELETE FROM review WHERE path=?", (normalized(row.path),))
+            if phase in ("moved", "duplicated"):
                 done += 1
-                progress(f"Moved {done:,} of {total:,} · Stop finishes the current file.")
+                progress(f"Verified {done:,} of {total:,} · Stop finishes the current file.")
 
         results = execute_moves(plan, record=record, cancel=cancel)
         with db:
