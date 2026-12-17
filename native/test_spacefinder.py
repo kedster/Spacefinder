@@ -311,6 +311,22 @@ class ScanTests(unittest.TestCase):
         with sqlite3.connect(self.index) as db:
             self.assertEqual(db.execute("SELECT name, size FROM files").fetchall(), [("alpha", 3)])
 
+    def test_incremental_scan_accepts_additive_file_column(self):
+        (self.a / "existing.txt").write_bytes(b"first")
+        self.scan(self.a, backend="crawl")
+        with closing(sqlite3.connect(self.index)) as db:
+            db.execute("ALTER TABLE files ADD COLUMN availability TEXT NOT NULL DEFAULT 'unknown'")
+            db.execute("UPDATE files SET availability='unavailable' WHERE name='existing.txt'")
+            db.commit()
+        (self.a / "existing.txt").write_bytes(b"changed")
+        (self.a / "new.txt").write_bytes(b"new")
+        self.scan(self.a, backend="crawl", incremental=True)
+        with closing(sqlite3.connect(self.index)) as db:
+            self.assertEqual(db.execute(
+                "SELECT name,availability,size FROM files ORDER BY name"
+            ).fetchall(), [("existing.txt", "unavailable", 7), ("new.txt", "unknown", 3)])
+
+
     def test_targeted_refresh_preserves_unrelated_cached_folders(self):
         child = self.a / "selected"
         child.mkdir()

@@ -413,8 +413,10 @@ class Scanner:
         match_names = bool(f.include_name or f.exclude_name)
         # A fresh, empty index has nothing to reconcile. The primary key still
         # enforces per-directory name uniqueness while loading rows directly.
-        insert_batch = ("INSERT INTO files VALUES(?,?,?,?,?,?,?,?,?)" if fresh_build
-                        else "INSERT INTO seen_files VALUES(?,?,?,?,?,?,?,?,?)")
+        # Index-owned fields only; a producer may add asset metadata columns.
+        columns = "dir,name,lname,ext,cat,size,mtime,atime,system"
+        target = "files" if fresh_build else "seen_files"
+        insert_batch = f"INSERT INTO {target}({columns}) VALUES(?,?,?,?,?,?,?,?,?)"
         with disk_entries(db, path, self.backend if mode == "full" else "crawl",
                           self.checkpoint) as (entries, backend, warning):
             journal = entries.journal if backend == "mft" else None
@@ -492,7 +494,7 @@ class Scanner:
                 if batch:
                     db.executemany(insert_batch, batch)
                 if not fresh_build:
-                    db.execute("""INSERT INTO files SELECT * FROM seen_files WHERE 1
+                    db.execute(f"""INSERT INTO files({columns}) SELECT {columns} FROM seen_files WHERE 1
                                   ON CONFLICT(dir,name) DO UPDATE SET size=excluded.size, mtime=excluded.mtime,
                                   atime=excluded.atime, system=excluded.system
                                   WHERE files.size<>excluded.size OR files.mtime<>excluded.mtime OR
