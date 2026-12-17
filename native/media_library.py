@@ -73,6 +73,8 @@ def library(index):
         db.execute("""CREATE TABLE IF NOT EXISTS enriched(
             path TEXT PRIMARY KEY, size INTEGER, modified REAL, version INTEGER, route TEXT,
             lap INTEGER, state TEXT, tags TEXT, fields TEXT, cover BLOB)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS art_checks(
+            path TEXT PRIMARY KEY, size INTEGER, modified REAL, query TEXT, due REAL)""")
         yield db
 
 
@@ -482,6 +484,9 @@ def migrate(index, rows, plan, cancel, progress):
                     manual = details(db, row, automatic=False)[1]
                     save(db, replacement, decision=state, tags=manual, target=goal, answers=answers)
                     db.execute("DELETE FROM enriched WHERE path=?", (normalized(dest),))
+                    db.execute("DELETE FROM art_checks WHERE path=?", (normalized(dest),))
+                    db.execute("UPDATE art_checks SET path=?,modified=? WHERE path=? AND size=? AND modified=?",
+                               (normalized(dest), replacement.modified, normalized(row.path), row.size, row.modified))
                     db.execute("UPDATE enriched SET path=?,modified=? WHERE path=? AND size=? AND modified=?",
                                (normalized(dest), replacement.modified, normalized(row.path), row.size, row.modified))
                     db.execute("DELETE FROM review WHERE path=?", (normalized(row.path),))

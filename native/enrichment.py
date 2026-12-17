@@ -15,6 +15,7 @@ import book_enrichment
 import media_library as lib
 import media_models
 import music_catalog
+import music_art
 import visual_enrichment as visual
 from extension_registry import REGISTRY
 from reports import FileRow
@@ -42,6 +43,8 @@ REQUIRED = {
 
 
 def missing(route, fields, tags, cover):
+    if fields.get("cover_source") == music_art.GENERATED:
+        cover = None
     values = dict(fields, tags=tags, cover=cover)
     return [name for name in REQUIRED[route].split() if not values.get(name) and
             not (name == "file_count" and values.get(name) == 0)]
@@ -224,13 +227,14 @@ def rows(source, extensions, selected=False):
 
 class Enricher(threading.Thread):
     """Warm up on incoming scan records. Commit only after successful inventory commit."""
-    def __init__(self, index, scanner=None, *, music_only=False, selection=None, queries=None):
+    def __init__(self, index, scanner=None, *, music_only=False, selection=None, queries=None, repeat_art=False):
         super().__init__(daemon=True)
         self.index = str(Path(index).absolute())
         self.scanner = scanner
         self.music_only = music_only
         self.selection = selection
         self.queries = dict(queries or {})
+        self.repeat_art = repeat_art
         self.folder_art = {}
         self.stop = threading.Event()
         self.ready = threading.Event()
@@ -419,6 +423,9 @@ class Enricher(threading.Thread):
                 existing.pop("note", None)
                 if old["cover"]:
                     existing["cover"] = old["cover"]
+                    if existing.get("cover_source") == music_art.MANUAL:
+                        fields.pop("cover", None)
+                        fields.pop("cover_source", None)
                 if existing.get("embedded_artist") and all(
                         fields.get(k) == existing.get("embedded_" + k) for k in ("artist", "title")):
                     # Preserve verified corrections across local passes on the same indexed file.
@@ -430,17 +437,29 @@ class Enricher(threading.Thread):
         else:
             if not previous or previous[0] == "Unavailable":
                 return
-            query = self.queries.get(row)
-            if previous[2] and not query:
-                return
             old = lib.enrichment(db, row)
             fields = old["fields"]
-            if old["cover"]:
+            query = self.queries.get(row)
+            repeat = self.repeat_art
+            generated = fields.get("cover_source") == music_art.GENERATED
+            if not query and (not old["cover"] or generated):
+                query = music_art.due(db, row)
+                repeat = bool(query)
+            if old["cover"] and not generated:
+                if not query:
+                    return
                 fields["cover"] = old["cover"]
             elif not self.album_cover(source, row, fields) and not query:
                 return
             if query and missing(route, fields, old["tags"], fields.get("cover")):
+                self.status = f"Checking approved music lookup · {self.pass_progress[0]+1}/{self.pass_progress[1]}"
                 music_catalog.lookup(row, fields, query, self.protected, self.stop)
+                if self.stop.is_set():
+                    return
+                music_art.fallback(fields)
+            if query or generated:
+                with db:
+                    music_art.schedule(db, row, query, repeat, fields)
             self.partial -= 1
         entry = record(row, route, self.lap, fields)
         if entry[6] == "Full":

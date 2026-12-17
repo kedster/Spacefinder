@@ -372,7 +372,7 @@ class App(DesktopTools, tk.Tk):
             self.after_cancel(self._enrich_timer)
             self._enrich_timer = None
 
-    def enrich_index(self, *, music_only=False, selection=None, queries=None):
+    def enrich_index(self, *, music_only=False, selection=None, queries=None, repeat_art=False):
         if self.enricher and self.enricher.is_alive():
             self.enricher.cancel()
             self.enrich_status.set("Stopping metadata work…")
@@ -384,7 +384,8 @@ class App(DesktopTools, tk.Tk):
             self.enrich_status.set("Wait for the current scan or move to finish.")
             return
         from enrichment import Enricher
-        self.enricher = Enricher(self.db_path, music_only=music_only, selection=selection, queries=queries)
+        self.enricher = Enricher(self.db_path, music_only=music_only, selection=selection,
+                                 queries=queries, repeat_art=repeat_art)
         self.enricher.start()
         self._watch_enrichment()
 

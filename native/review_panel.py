@@ -12,6 +12,7 @@ from features import human
 import media_library as lib
 import media_models
 import music_catalog
+import music_art
 import enrichment
 
 
@@ -229,6 +230,7 @@ class ReviewPanel(tk.Toplevel):
         self.button(bottom, "Skip", lambda: self.edit("Skip"))
         self.button(bottom, "Reset decision", lambda: self.edit("Unreviewed"))
         self.move = self.button(bottom, "Preview move…", self.preview)
+        self.art_button = self.button(bottom, "Cover art…", self.cover_options)
         ttk.Label(bottom, text="Only selected Keep files move. Skip never deletes.", wraplength=340).pack(side="left")
         tags = self.line(body, "bottom")
         ttk.Label(tags, text="SpaceFinder tags").pack(side="left")
@@ -413,7 +415,7 @@ class ReviewPanel(tk.Toplevel):
         active = bool(worker and worker.is_alive())
         self.stop_metadata.configure(state="normal" if active and not worker.stop.is_set() else "disabled")
         if self.idle:
-            for button in (self.enrich_button, self.enrich_selection, self.lookup_button):
+            for button in (self.enrich_button, self.enrich_selection, self.lookup_button, self.art_button):
                 button.configure(state="disabled" if active else "normal")
         if worker and (active or self.last_worker is not worker):
             self.last_worker = worker
@@ -448,6 +450,46 @@ class ReviewPanel(tk.Toplevel):
         self.job("Checking saved fields across all matching pages…", enrichment.explain,
                  (self.scope_rows,), show)
 
+    def cover_options(self):
+        if not self.current() or not self.idle:
+            return
+        keys = self.tree.selection()
+        if self.all_matches.get() or len(keys) != 1 or self.rows[keys[0]][0].category != "Audio":
+            self.notice.configure(text="Select one song to manage its artwork.")
+            return
+        row = self.rows[keys[0]][0]
+        old = self.metadata.get(row.path)
+        if not old:
+            self.notice.configure(text="Use Enrich selected before choosing artwork.")
+            return
+        dialog = tk.Toplevel(self)
+        dialog.title("Cover art")
+        dialog.transient(self)
+        source = old["fields"].get("cover_source", "No artwork")
+        ttk.Label(dialog, wraplength=430, padding=12, text=(
+            f"{row.name}\n{source}\n\nChoose a PNG or JPEG to save a thumbnail in SpaceFinder. "
+            "Your choice takes priority over future searches. A locally generated sleeve stays "
+            "provisional and can be replaced by verified artwork. Use Look up songs to enable retries."
+        )).pack(fill="x")
+
+        def change(action):
+            path = None
+            if action == "upload":
+                path = filedialog.askopenfilename(parent=dialog, title="Choose cover for this song",
+                                                  filetypes=[("Cover art", "*.jpg *.jpeg *.png")])
+                if not path:
+                    return
+            dialog.destroy()
+            if self.current():
+                self.job("Updating cover art…", music_art.change, (self.index, row, action, path), self.updated)
+
+        for text, action in (("Choose image…", "upload"), ("Generate locally", "generate"),
+                             ("Stop automatic artwork checks", "stop")):
+            ttk.Button(dialog, text=text, command=lambda a=action: change(a),
+                       state="disabled" if action == "generate" and old["cover"] else "normal"
+                       ).pack(fill="x", padx=12, pady=5)
+        dialog.grab_set()
+
     def lookup_songs(self):
         if not self.idle or not self.current():
             return
@@ -469,7 +511,7 @@ class ReviewPanel(tk.Toplevel):
             "For a live version you can supply an artist’s YouTube video ID instead. "
             "Only that ID goes to YouTube. No files or paths are uploaded. "
             "Audio matches can fill gaps and correct reversed artist/title tags in the index. "
-            "Your files stay unchanged."
+            "Your files stay unchanged. Missing covers get a provisional sleeve generated locally."
         )).pack(fill="x")
         area = ttk.Frame(dialog)
         area.pack(fill="both", expand=True)
@@ -502,10 +544,16 @@ class ReviewPanel(tk.Toplevel):
                     "Choose songs and enter an artist and title or credited artist list. "
                     "Use only an 11-character ID for videos. Remove paths and links.", parent=dialog)
                 return
+            repeat_art = retry.get()
             dialog.destroy()
             if self.current() and not (self.owner.enricher and self.owner.enricher.is_alive()):
-                self.owner.enrich_index(music_only=True, selection=tuple(queries), queries=queries)
+                self.owner.enrich_index(music_only=True, selection=tuple(queries), queries=queries,
+                                        repeat_art=repeat_art)
 
+        retry = tk.BooleanVar(dialog, False)
+        ttk.Checkbutton(dialog, variable=retry,
+                        text="Retry these public searches for missing covers during future enrichment (once a day at most)"
+                        ).pack(anchor="w", padx=10, pady=4)
         footer = self.line(dialog)
         ttk.Button(footer, text="Look up checked songs", command=start).pack(side="right", padx=8, pady=8)
         ttk.Button(footer, text="Cancel", command=dialog.destroy).pack(side="right")
