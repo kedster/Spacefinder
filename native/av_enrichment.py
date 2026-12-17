@@ -225,6 +225,16 @@ def _chunks(data):
 
 def _wave(out, raw, file_size, deep):
     end = _number(raw, 4, order="little") + 8
+    # Some encoders include the eight-byte RIFF header in the payload size.
+    # Only accept this when the complete file is present and every padded
+    # chunk fits exactly. Never infer missing samples from a truncated stream.
+    if end == file_size + 8 and len(raw) == file_size:
+        try:
+            lengths = [8 + n + (n & 1) for _, _, n in _chunks(raw[12:])]
+            if sum(lengths) == file_size - 12:
+                end = file_size
+        except _Incomplete:
+            pass
     inconsistent = end > file_size
     if inconsistent:
         out["note"] = "WAV header declares more bytes than the file contains. Duration unverified."
@@ -254,6 +264,8 @@ def _wave(out, raw, file_size, deep):
             if size % alignment:
                 raise _Incomplete
             out["duration"] = size / (alignment * rate)
+            if _number(raw, 4, order="little") == file_size:
+                out["duration_source"] = "WAV sample frames · verified chunk boundaries"
         elif name == b"LIST" and data.startswith(b"INFO"):
             for key, text, _ in _chunks(data[4:]):
                 if key in _RIFF:
