@@ -437,6 +437,8 @@ def history(index, offset):
 
 def repair(index):
     """Only replay confirmed moves. Never infer or retry a filesystem action."""
+    if session_store.private(index):
+        return None
     from media_reindex import reindex_moves
     with library(index) as db:
         rows = pending(db)
@@ -506,5 +508,11 @@ def migrate(index, rows, plan, cancel, progress):
                 if result.status in ("skipped", "failed"):
                     db.execute("UPDATE journal SET phase=? WHERE batch=? AND source=? AND phase='planned'",
                                (result.status, batch, str(result.item.source)))
+    if session_store.private(index):
+        progress("Updating this private window only…")
+        try:
+            return results, session_store.apply_transfers(index, results, by_path)
+        except sqlite3.Error:
+            return results, dict(state="private_stale")
     progress("Updating the affected folders and index totals…")
     return results, repair(index)

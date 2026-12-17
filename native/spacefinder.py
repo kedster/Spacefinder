@@ -8,6 +8,8 @@ import zlib
 import os
 import queue
 import sqlite3
+import session_store
+import subprocess
 import sys
 import threading
 import time
@@ -93,14 +95,15 @@ def squarify(items, x, y, w, h):
 
 
 class App(DesktopTools, tk.Tk):
-    def __init__(self, db_path=None):
+    def __init__(self, db_path=None, *, private=False):
         # On a second launch in this interpreter, collect destroyed Tk
         # widgets on their owning thread before starting background work.
         gc.collect()
         super().__init__()
-        self.title("Spacefinder")
+        self.private = private
+        self.title("SpaceFinder · PRIVATE · Memory only" if private else "Spacefinder")
         self.geometry("1300x860")
-        self.db_path = db_path or DB_PATH
+        self.db_path = session_store.begin() if private else (db_path or DB_PATH)
         self.db = connect(self.db_path)
         self.search_store = SearchStore(self.db_path)
         self.protocol("WM_DELETE_WINDOW", self.close)
@@ -144,19 +147,35 @@ class App(DesktopTools, tk.Tk):
         self.load_index()
 
     def _build(self):
+        if self.private:
+            banner = tk.Frame(self, background="#152f46")
+            banner.pack(fill="x")
+            tk.Label(banner, bg="#152f46", fg="#80e6d5", font=("Segoe UI", 10, "bold"),
+                     text="PRIVATE   /   MEMORY ONLY", padx=10, pady=8).pack(side="left")
+            ttk.Button(banner, text="End private session", command=self.close).pack(side="right", padx=8)
+            tk.Label(banner, bg="#152f46", fg="white", justify="left", text=(
+                "Closing clears results, searches, tags and transfer history. File changes and explicit exports remain.\n"
+                "External apps, online services and other scans can still see files you share or place in their scope."
+            )).pack(side="left")
         top = ttk.Frame(self)
         top.pack(fill="x", padx=6, pady=4)
-        self.root_var = tk.StringVar(value="C:\\" if sys.platform == "win32" else "/")
+        self.root_var = tk.StringVar(value="" if self.private else "C:\\" if sys.platform == "win32" else "/")
+        if not self.private:
+            self.private_button = ttk.Button(top, text="New private window", command=self.open_private)
+            self.private_button.pack(side="right", padx=4)
         ttk.Entry(top, textvariable=self.root_var, width=12).pack(side="left", fill="x", expand=True)
         ttk.Button(top, text="Targets…", command=self.pick_targets).pack(side="left", padx=2)
         self.scan_btn = ttk.Button(top, text="Scan / Rescan", command=self.start_scan)
+        if self.private:
+            self.scan_btn.configure(text="Scan privately")
         self.scan_btn.pack(side="left", padx=4)
         self.pause_btn = ttk.Button(top, text="Pause", command=self.pause_scan, state="disabled")
         self.pause_btn.pack(side="left", padx=2)
         self.cancel_btn = ttk.Button(top, text="Cancel", command=self.cancel_scan, state="disabled")
         self.cancel_btn.pack(side="left")
         ttk.Button(top, text="Up", command=self.up).pack(side="left")
-        self.status = tk.StringVar(value="No index. Pick a folder or drive and press Scan.")
+        self.status = tk.StringVar(value="Choose Targets to start a private search. Your saved index stays separate."
+                                   if self.private else "No index. Pick a folder or drive and press Scan.")
         status_line = ttk.Label(self, textvariable=self.status, anchor="w")
         status_line.pack(fill="x", padx=8)
         status_line.bind("<Configure>", lambda event: status_line.configure(wraplength=max(1, event.width - 4)))
@@ -164,6 +183,8 @@ class App(DesktopTools, tk.Tk):
         metadata = ttk.Frame(self)
         metadata.pack(fill="x", padx=6, pady=2)
         self.enrich_btn = ttk.Button(metadata, text="Enrich index", command=self.enrich_index)
+        if self.private:
+            self.enrich_btn.configure(text="Enrich session")
         self.enrich_btn.pack(side="left")
         ttk.Button(metadata, text="Music…", command=lambda: self.open_media_review(music=True)).pack(
             side="left", padx=4)
@@ -397,7 +418,7 @@ class App(DesktopTools, tk.Tk):
             self.enrich_btn.configure(text="Stop metadata")
             self._enrich_timer = self.after(300, self._watch_enrichment)
         else:
-            self.enrich_btn.configure(text="Enrich index")
+            self.enrich_btn.configure(text="Enrich session" if self.private else "Enrich index")
             pane = getattr(self, "_media_review", None)
             if pane and pane.winfo_exists():
                 if not pane.idle or pane.grab_current():
@@ -406,6 +427,8 @@ class App(DesktopTools, tk.Tk):
                     pane.enrichment_finished(worker.status)
 
     def start_scan(self, incremental=True, *, changed=(), config=None, scheduled=False, journal_only=False):
+        if self.private and (scheduled or journal_only):
+            return
         if getattr(self, "_moving_media", False):
             self.status.set("Finish the current move before scanning.")
             self.arm_schedule()
@@ -549,6 +572,19 @@ class App(DesktopTools, tk.Tk):
             self.cancel_btn.state(["disabled"])
             self._show_progress(self.scanner)
 
+    def open_private(self):
+        # A separate interpreter isolates workers, Tk callbacks, caches and the
+        # lifetime of the in-memory database. Do not pass a path or search term.
+        args = [sys.executable]
+        if not getattr(sys, "frozen", False):
+            entry = getattr(__loader__, "archive", __file__)
+            args.extend(["-B", os.path.abspath(entry)])
+        try:
+            subprocess.Popen([*args, "--private"], close_fds=True,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except OSError:
+            messagebox.showerror("Private window", "Could not open a private window.", parent=self)
+
     def close(self):
         if getattr(self, "_moving_media", False):
             self.status.set("A move is in progress. Use Stop in AI Review, then wait for the index update.")
@@ -560,6 +596,8 @@ class App(DesktopTools, tk.Tk):
         self.cancel_search()
         self.thumbs.close()
         self.db.close()
+        if self.private:
+            session_store.end(self.db_path)
         self.destroy()
 
     # ---- treemap ----
@@ -1173,7 +1211,9 @@ class App(DesktopTools, tk.Tk):
 
 def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
-    if args == ["--portable"]:
+    if args == ["--private"]:
+        App(private=True).mainloop()
+    elif args == ["--portable"]:
         App(os.path.join(portable_directory(), "spacefinder.db")).mainloop()
     elif args in (["--ai-review"], ["--music"]):
         app = App()

@@ -213,6 +213,9 @@ class Scanner:
         self.roots = normalize_targets(root)
         self.root = self.roots[0] if len(self.roots) == 1 else "Scan targets"
         self.db_path = normpath(db_path or DB_PATH)
+        if session_store.private(self.db_path) and any(
+                p.replace("/", "\\").upper().removeprefix("\\\\?\\").startswith("H:") for p in self.roots):
+            raise ValueError("That volume is excluded.")
         self.filters = filters or ScanFilter()
         self.incremental = incremental or journal_only
         self.journal_only = journal_only

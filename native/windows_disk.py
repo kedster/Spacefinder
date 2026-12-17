@@ -60,13 +60,15 @@ if WINDOWS:
     query_recycle = api(shell, "SHQueryRecycleBinW", ctypes.c_long, w.LPCWSTR, ctypes.POINTER(RecycleInfo))
 
 
-def available_drives():
+def available_drives(*, exclude=()):
     if not WINDOWS:
         return [os.path.abspath(os.sep)]
     mask = drive_mask()
     roots = [f"{chr(65 + n)}:\\" for n in range(26) if mask & (1 << n)]
     ready = []
     for root in roots:
+        if root[:2].upper() in exclude:
+            continue
         if drive_type(root) in (2, 3, 4, 5, 6):
             try:
                 os.stat(io_path(root))

@@ -122,6 +122,7 @@ class ReviewPanel(tk.Toplevel):
         gc.collect()
         super().__init__(owner)
         self.owner = owner
+        self.private = getattr(owner, "private", False)
         self.index = str(Path(owner.db_path).absolute())
         self.title("SpaceFinder · AI Review")
         self.geometry("1140x760")
@@ -149,8 +150,11 @@ class ReviewPanel(tk.Toplevel):
         self.compare.pack(side="left", padx=10)
         self.controls.append(self.compare)
         self.button(top, "Use full search", lambda: self.use_search(full=True))
-        self.button(top, "Move history", self.history)
-        self.button(top, "Retry index update", self.retry)
+        self.button(top, "Session transfers" if self.private else "Move history", self.history)
+        if not self.private:
+            self.button(top, "Retry index update", self.retry)
+        else:
+            ttk.Label(top, text="PRIVATE · File changes remain. History clears on close.").pack(side="left", padx=6)
         self.scope = ttk.Label(body, wraplength=780)
         self.scope.pack(fill="x", pady=3)
         bar = self.line(body)
@@ -552,9 +556,12 @@ class ReviewPanel(tk.Toplevel):
                                         repeat_art=repeat_art)
 
         retry = tk.BooleanVar(dialog, False)
-        ttk.Checkbutton(dialog, variable=retry,
-                        text="Retry these public searches for missing covers during future enrichment (once a day at most)"
-                        ).pack(anchor="w", padx=10, pady=4)
+        if not self.private:
+            ttk.Checkbutton(dialog, variable=retry,
+                            text="Retry these public searches for missing covers during future enrichment (once a day at most)"
+                            ).pack(anchor="w", padx=10, pady=4)
+        else:
+            ttk.Label(dialog, text="Private window · Online searches leave this computer. No automatic retries.").pack()
         footer = self.line(dialog)
         ttk.Button(footer, text="Look up checked songs", command=start).pack(side="right", padx=8, pady=8)
         ttk.Button(footer, text="Cancel", command=dialog.destroy).pack(side="right")
@@ -579,8 +586,10 @@ class ReviewPanel(tk.Toplevel):
     def filter(self):
         if not self.idle:
             return
-        self.enrich_button.configure(text="Enrich all music" if self.route.get() == "Music" else "Enrich index")
-        self.title("SpaceFinder · Music review" if self.route.get() == "Music" else "SpaceFinder · AI Review")
+        label = "Enrich session" if self.private else "Enrich index"
+        self.enrich_button.configure(text="Enrich all music" if self.route.get() == "Music" else label)
+        self.title(("PRIVATE · " if self.private else "") + "SpaceFinder · " +
+                   ("Music review" if self.route.get() == "Music" else "AI Review"))
         self.scope_rows = lib.Selection(self.index, self.args, self.route.get(), self.choice.get(),
                                         self.tag_filter.get().strip(), self.initial, self.depth.get())
         self.page(0)
@@ -821,8 +830,9 @@ class ReviewPanel(tk.Toplevel):
         verb = "Copy" if retain else "Move"
         summary = (f"{verb} {count:,} files · {human(size)} · {len(plan)-count:,} blocked · {ignored:,} not marked Keep\n"
                    f"Destination · {folder}\n{flagged:,} flagged · Existing names get numbered copies. No overwrites. "
-                   "Checked the current index, prior moves and occupied target names. Other unindexed copies may exist. "
-                   "Files outside scan targets remain in Move history.")
+                   "Checked current results, transfers and occupied names. Other copies may exist. ")
+        summary += ("Private session only. Transfer history clears on close." if self.private else
+                    "Files outside scan targets remain in Move history.")
         self.notice.configure(text="Review the plan before transferring any files.")
         display = sorted(plan, key=lambda r: not r.warnings)
         dialog, footer = list_window(self, "Preview " + verb.lower(), summary, lambda i: display[i:i+lib.PAGE+1],
@@ -842,8 +852,10 @@ class ReviewPanel(tk.Toplevel):
             amount = sum(not item.reason for item in approved)
             warning = f"Includes {flagged:,} flagged files. Existing copies stay in place.\n" if flagged and include.get() else ""
             effect = "Originals will stay in place." if retain else "The originals will be removed from their current folders."
+            after = ("Only this private view will change. No rescan or saved recovery log." if self.private
+                     else "SpaceFinder will update the index afterward.")
             if not messagebox.askyesno("Confirm " + verb.lower(), f"{verb} {amount:,} files to {folder}?\n\n{warning}{effect} "
-                                       "SpaceFinder will update the index afterward.", parent=dialog, default="no"):
+                                       + after, parent=dialog, default="no"):
                 return
             dialog.destroy()
             self.owner.stop_enrichment()
@@ -861,20 +873,25 @@ class ReviewPanel(tk.Toplevel):
         moved = sum(r.status == "moved" for r in results)
         copied = sum(r.status == "duplicated" for r in results)
         message = f"{moved:,} moved · {copied:,} copied · {len(results)-moved-copied:,} incomplete. "
-        if receipt and receipt["state"] == "ready":
-            message += (f"Index updated · {receipt['indexed']:,} added · {receipt['outside']:,} outside targets · "
-                        f"{receipt['excluded']:,} filtered out.")
+        if receipt and receipt["state"] in ("ready", "private"):
+            if self.private:
+                message += f"Private view updated · {receipt['outside']:,} outside this view · No rescan."
+            else:
+                message += (f"Index updated · {receipt['indexed']:,} added · {receipt['outside']:,} outside targets · "
+                            f"{receipt['excluded']:,} filtered out.")
             self.owner.load_index(restore_settings=False, operation="Transfer complete")
             self.base = lib.stamp(self.owner.db)
             self.initial = ()
             self.args = self.owner.search_args()
             self.scope_rows = lib.Selection(self.index, self.args, self.route.get(), self.choice.get(),
                                             self.tag_filter.get().strip(), completion=self.depth.get())
-            self.scope.configure(text="Updated main search after move · Use Move history for destination paths.")
+            self.scope.configure(text="Use Session transfers for destination paths." if self.private else
+                                 "Updated main search after move · Use Move history for destination paths.")
             self.page(0, message)
         else:
             if receipt or moved or copied:
-                message += "Index update incomplete. Check Move history, retry or rescan."
+                message += ("Private results may be stale. Check Session transfers." if self.private else
+                            "Index update incomplete. Check Move history, retry or rescan.")
                 self.owner.status.set(message)
             self.notice.configure(text=message)
         if results:
@@ -882,8 +899,9 @@ class ReviewPanel(tk.Toplevel):
                         lambda r: f"{r.status} · {r.reason or r.item.method}\n{r.item.source}\n→ {r.item.destination}")
 
     def history(self):
-        list_window(self, "Move history", "Local move log. Check both paths for interrupted or copied entries. "
-                    "Retry only updates the index for confirmed moves.",
+        list_window(self, "Session transfers" if self.private else "Move history",
+                    "Only in memory. Check both paths before closing." if self.private else
+                    "Local move log. Check both paths for interrupted or copied entries. Retry updates the index for confirmed moves.",
                     lambda i: lib.history(self.index, i),
                     lambda r: f"{r[0]} · {r[3] or 'No tags'}\n{r[1]}\n→ {r[2]}" +
                     (f"\nTemporary copy · {r[4]}" if r[4] and r[0]=='planned' else ""))

@@ -102,7 +102,9 @@ def _ffmpeg_thumb(path, size):
     return None
 
 
-def render_thumb(path, size):
+def render_thumb(path, size, *, private=False):
+    if private:
+        return _render(path, size)
     try:
         mtime = os.path.getmtime(path)
     except OSError:
@@ -114,12 +116,7 @@ def render_thumb(path, size):
             return f.read()
     except OSError:
         pass
-    ext = ext_of(path)
-    data = None
-    if ext in IMG_EXTS and Image:
-        data = _pil_thumb(path, size)
-    elif ext in VIDEO_EXTS and FFMPEG:
-        data = _ffmpeg_thumb(path, size)
+    data = _render(path, size)
     if data:
         try:
             os.makedirs(THUMB_DIR, exist_ok=True)
@@ -128,6 +125,14 @@ def render_thumb(path, size):
         except OSError:
             pass
     return data
+
+
+def _render(path, size):
+    ext = ext_of(path)
+    if ext in IMG_EXTS and Image:
+        return _pil_thumb(path, size)
+    if ext in VIDEO_EXTS and FFMPEG:
+        return _ffmpeg_thumb(path, size)
 
 
 class Thumbs:
@@ -152,16 +157,16 @@ class Thumbs:
             self.waiting[key].append(cb)
             return None
         self.waiting[key] = [cb]
-        self.pool.submit(self._work, self.done, key)
+        self.pool.submit(self._work, self.done, key, getattr(self.root, "private", False) is True)
         if self.poll_job is None:
             self.poll_job = self.root.after(80, self._pump)
         return None
 
     @staticmethod
-    def _work(done, key):
+    def _work(done, key, private=False):
         # A slow render can finish after the desktop closes. Only retain
         # the output queue and the path, never the Tk root or callbacks.
-        done.put((key, render_thumb(*key)))
+        done.put((key, render_thumb(*key, private=True) if private else render_thumb(*key)))
 
     def close(self):
         if self.poll_job is not None:

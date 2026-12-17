@@ -3,6 +3,7 @@ import json
 import os
 import queue
 import sqlite3
+import session_store
 import sys
 import threading
 import time
@@ -95,6 +96,8 @@ def vortex_status(home, receiver):
 
 
 class DesktopTools:
+    private = False
+
     def build_menus(self):
         menu = tk.Menu(self)
         self.config(menu=menu)
@@ -104,13 +107,14 @@ class DesktopTools:
         scan.add_command(label="Scan filters…", command=lambda: self.edit_filters("scan_filters"))
         scan.add_command(label="Full scan", command=lambda: self.start_scan(incremental=False))
         scan.add_command(label="Refresh this folder only", command=self.refresh_folder)
-        scan.add_command(label="Schedule scans…", command=self.set_schedule)
-        if WINDOWS:
+        if not self.private:
+            scan.add_command(label="Schedule scans…", command=self.set_schedule)
+        if WINDOWS and not self.private:
             scan.add_checkbutton(label="Live NTFS updates", variable=self.follow_journal, command=self.toggle_journal)
         scan.add_separator()
         for label, value in (("Auto", "auto"), ("Directory crawl", "crawl"), ("NTFS MFT", "mft")):
             scan.add_radiobutton(label=label, value=value, variable=self.backend)
-        if WINDOWS:
+        if WINDOWS and not self.private:
             scan.add_separator()
             scan.add_command(label="Administrator mode" if is_admin() else "Restart as administrator",
                              command=self.launch_elevated, state="disabled" if is_admin() else "normal")
@@ -119,11 +123,12 @@ class DesktopTools:
         sources = tk.Menu(menu, tearoff=False)
         sources.add_command(label="Manage sources…", command=self.manage_sources)
         sources.add_command(label="Export and replay…", command=lambda: self.manage_sources(export=True))
-        if WINDOWS and os.getenv("LOCALAPPDATA"):
+        if not self.private and WINDOWS and os.getenv("LOCALAPPDATA"):
             folder = Path(os.environ["LOCALAPPDATA"]) / "SpaceFinder" / "Vortex"
             if (folder / "connection.json").is_file():
                 sources.add_command(label="RDF connection…", command=lambda: self.vortex_connection(folder))
-        menu.add_cascade(label="Sources", menu=sources)
+        if not self.private:
+            menu.add_cascade(label="Sources", menu=sources)
 
         searches = tk.Menu(menu, tearoff=False)
         searches.add_command(label="Save current search…", command=self.save_current_search)
@@ -147,14 +152,16 @@ class DesktopTools:
         from office_metadata import open_metadata
         reports.add_command(label="Document metadata…", command=lambda: open_metadata(self))
         reports.add_command(label="Export files…", command=self.export_files)
-        reports.add_command(label="Save snapshot…", command=self.save_index_snapshot)
+        if not self.private:
+            reports.add_command(label="Save snapshot…", command=self.save_index_snapshot)
         reports.add_command(label="Compare with snapshot…", command=self.compare_snapshot)
         menu.add_cascade(label="Reports", menu=reports)
 
         view = tk.Menu(menu, tearoff=False)
         view.add_command(label="AI Review and move…", command=self.open_media_review)
         view.add_command(label="E-book review…", command=self.ebook_review)
-        view.add_command(label="Open saved review…", command=self.open_saved_review)
+        if not self.private:
+            view.add_command(label="Open saved review…", command=self.open_saved_review)
         view.add_command(label="Results filters…", command=lambda: self.edit_filters("result_filters"))
         view.add_command(label="File type breakdown", command=lambda: self.show_breakdown("extension"))
         view.add_command(label="Folder breakdown", command=lambda: self.show_breakdown("folder"))
@@ -239,6 +246,8 @@ class DesktopTools:
         update()
 
     def manage_sources(self, *, export=False):
+        if self.private:
+            return
         # The checkout and installed scripts have a context directory. The
         # portable archive and frozen app bundle those modules at top level.
         root = Path(__file__).resolve().parent
@@ -334,7 +343,7 @@ class DesktopTools:
         ttk.Label(frame, text="Select drives").pack(anchor="w")
         drives = tk.Listbox(frame, selectmode="extended", exportselection=False, height=5, width=58)
         drives.pack(fill="both", expand=True, pady=(2, 6))
-        candidates = available_drives()
+        candidates = available_drives(exclude=("H:",)) if self.private else available_drives()
         current = self.read_targets()
         for index, path in enumerate(candidates):
             drives.insert("end", path)
@@ -368,7 +377,7 @@ class DesktopTools:
         ttk.Button(buttons, text="Apply targets", command=apply).pack(side="right")
 
     def scan_all(self):
-        self.set_targets(available_drives())
+        self.set_targets(available_drives(exclude=("H:",)) if self.private else available_drives())
         self.start_scan()
 
     def set_targets(self, paths):
@@ -656,6 +665,8 @@ class DesktopTools:
                                 lambda _: self.status.set(f"Exported results to {path}"))
 
     def save_index_snapshot(self):
+        if self.private:
+            return
         if self.require_index():
             path = filedialog.asksaveasfilename(defaultextension=".db", filetypes=[("SQLite snapshot", "*.db")])
             if path:
@@ -753,6 +764,13 @@ class DesktopTools:
         except OSError as exc:
             messagebox.showerror("Spacefinder", str(exc))
             completed = False
+        if self.private:
+            if completed:
+                session_store.forget_recycled(self.db_path, paths)
+                self.load_index(restore_settings=False, operation="Updated private view")
+            else:
+                self.status.set("Recycle incomplete. Private results may be stale. No rescan started.")
+            return
         if not completed:
             self.status.set("Recycle Bin operation incomplete. Refreshing the affected folders.")
         parents = [os.path.dirname(path) for path in paths] if is_current(self.db) else []
@@ -781,6 +799,9 @@ class DesktopTools:
         ttk.Button(window, text="Done", command=window.destroy).pack(anchor="e", padx=12, pady=8)
 
     def load_preferences(self):
+        if self.private:
+            self.apply_theme(save=False)
+            return
         try:
             with open(os.fspath(self.db_path) + ".settings.json", encoding="utf-8") as settings:
                 prefs = json.load(settings)
@@ -794,6 +815,8 @@ class DesktopTools:
         self.apply_theme(save=False)
 
     def save_preferences(self):
+        if self.private:
+            return
         prefs = {"dark": self.dark.get(), "columns": list(self.ftree["displaycolumns"])}
         try:
             with destination(os.fspath(self.db_path) + ".settings.json", mode="w", encoding="utf-8") as settings:
